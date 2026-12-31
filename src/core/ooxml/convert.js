@@ -55,10 +55,7 @@ function extFromName(name) {
   return normalizeImageExt(m[1])
 }
 
-function extFromMime(mime) {
-  const subtype = String(mime || "").toLowerCase().replace(/^image\//, "").split("+")[0]
-  return normalizeImageExt(subtype)
-}
+
 
 /**
  * Load image bytes from a local path, data URL, or http(s) URL.
@@ -76,12 +73,15 @@ export async function loadImage(src, baseDir) {
     }
     const mime = dataUrl[1].toLowerCase()
     const base64 = dataUrl[2].replace(/\s+/g, "")
-    const buffer = Buffer.from(base64, "base64")
-    if (!buffer || buffer.length === 0) {
-      throw new DocxError(`Inline image data URL is empty or not valid base64 (${mime}).`, { code: "EIMAGE" })
+    if (!base64 || !/^[A-Za-z0-9+/]+={0,2}$/.test(base64) || base64.length % 4 === 1) {
+      throw new DocxError(`Inline image data URL is not valid base64 (${mime}).`, { code: "EIMAGE" })
     }
-    const ext = sniffImageExt(buffer) ?? extFromMime(mime)
-    if (!ext) throw new DocxError(`Unsupported inline image type "${mime}". Supported: png, jpeg, gif, bmp, webp.`, { code: "EIMAGE" })
+    const padded = base64.length % 4 === 0 ? base64 : base64 + "=".repeat(4 - (base64.length % 4))
+    const buffer = Buffer.from(padded, "base64")
+    const ext = sniffImageExt(buffer)
+    if (!ext) {
+      throw new DocxError(`Data URL (${mime}) does not contain a valid png, jpeg, gif, bmp or webp image.`, { code: "EIMAGE" })
+    }
     return { buffer, ext, name: `image.${ext}` }
   }
   if (/^https?:\/\//i.test(value)) {

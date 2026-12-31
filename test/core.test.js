@@ -349,4 +349,17 @@ test("insert_image accepts base64 data URLs (including whitespace and MIME param
   assert.equal(Number(extent.getAttribute("cy")), 2 * 360000)
   // Unsupported / malformed data URLs produce a clear error
   await assert.rejects(() => applyEditOps(model, [{ op: "insert_image", image: "data:text/plain;base64,aGVsbG8=" }]), /Unsupported data URL image/)
+  // Invalid base64 characters must be rejected instead of writing a corrupted image
+  const before = model.blockCount()
+  await assert.rejects(
+    () => applyEditOps(model, [{ op: "insert_image", image: "data:image/png;base64,!!!notbase64!!!" }]),
+    /not valid base64/,
+  )
+  // Valid base64 that is not an image (magic bytes / length check) is rejected too
+  await assert.rejects(
+    () => applyEditOps(model, [{ op: "insert_image", image: "data:image/png;base64,aGVsbG8gd29ybGQhIQ==" }]),
+    /does not contain a valid png, jpeg, gif, bmp or webp image/,
+  )
+  assert.equal(model.blockCount(), before)
+  assert.equal(reloaded.pkg.parts().filter((p) => p.startsWith("word/media/")).length, 1)
 })

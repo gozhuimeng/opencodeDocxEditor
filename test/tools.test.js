@@ -53,7 +53,8 @@ test("plugin setup registers the docx namespace and all nine tools", async () =>
   )
   for (const tool of added) {
     assert.equal(tool.options.namespace, "docx")
-    assert.equal(tool.options.codemode, true)
+    // render_page is a direct tool so its image attachments reach the model; the rest run in Code Mode.
+    assert.equal(tool.options.codemode, tool.name !== "render_page")
     assert.equal(tool.input.type, "object")
     assert.ok(typeof tool.description === "string" && tool.description.length > 20)
   }

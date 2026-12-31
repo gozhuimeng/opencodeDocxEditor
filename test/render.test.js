@@ -74,9 +74,16 @@ test("headless-html renderer produces PNG images for requested pages and returns
   for (const part of imageParts) {
     assert.equal(part.type, "file")
     assert.equal(part.mime, "image/png")
-    assert.match(part.uri, /^file:\/\//)
+    assert.match(part.uri, /^data:image\/png;base64,/)
     assert.match(part.name, /^page-\d\.png$/)
   }
+  // The inline data URL must decode to exactly the PNG saved on disk.
+  for (let i = 0; i < imageParts.length; i += 1) {
+    const part = imageParts[i]
+    const saved = await fs.readFile(path.join(dir, ".preview", `page-${i + 1}.png`))
+    assert.deepEqual(Buffer.from(part.uri.split(",", 2)[1], "base64"), saved)
+  }
+  assert.match(summary.note, /read tool on each path in `saved`/)
   for (const file of [".preview/page-1.png", ".preview/page-2.png"]) {
     const abs = path.join(dir, file)
     assert.ok(await exists(abs))

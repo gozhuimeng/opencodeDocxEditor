@@ -25,7 +25,12 @@ export function createDocxPluginSetup({ createTools = createDocxTools, logger = 
           "docx_render_page to inspect the rendered pages as images and fix layout -> docx_export_pdf when a PDF is needed.",
       })
       for (const tool of tools) {
-        editor.add({ ...tool, options: { namespace: "docx", codemode: true } })
+        // docx_render_page is exposed as a direct tool (codemode: false): in OpenCode V2,
+        // a tool invoked inside Code Mode `execute` returns only its text projection to the
+        // model, so image attachments would never reach the model. Direct tool calls relay
+        // the text + image file parts (base64 data URLs) as model-visible attachments.
+        const codemode = tool.name !== "render_page"
+        editor.add({ ...tool, options: { namespace: "docx", codemode } })
       }
     })
     logger?.log?.(`[opencode-docx-editor] loaded v${PLUGIN_VERSION} (namespace docx, ${tools.length} tools) from ${baseDir}`)

@@ -3,7 +3,7 @@ import { Plugin } from "@opencode/plugin";
 
 // src/constants.js
 var PLUGIN_ID = "opencode-docx-editor";
-var PLUGIN_VERSION = "0.0.2";
+var PLUGIN_VERSION = "0.0.3";
 var NS = {
   w: "http://schemas.openxmlformats.org/wordprocessingml/2006/main",
   r: "http://schemas.openxmlformats.org/officeDocument/2006/relationships",
@@ -370,11 +370,6 @@ function displayPath(baseDir, absolutePath) {
   const rel = path.relative(baseDir, absolutePath);
   if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) return absolutePath;
   return rel.split(path.sep).join("/");
-}
-function toFileUrl(absolutePath) {
-  let resolved = path.resolve(absolutePath).replace(/\\/g, "/");
-  if (!resolved.startsWith("/")) resolved = `/${resolved}`;
-  return `file://${encodeURI(resolved).replace(/#/g, "%23").replace(/\?/g, "%3F")}`;
 }
 async function atomicWrite(filePath, data) {
   await fs.mkdir(path.dirname(filePath), { recursive: true });
@@ -7139,7 +7134,7 @@ function createDocxTools({ baseDir, config } = {}) {
   });
   tools.push({
     name: "render_page",
-    description: "Render selected pages of a Word document to PNG images and return them as image attachments so you can visually judge layout, styles, alignment, spacing and page breaks. Renderer chain (auto): word-com (Windows + Microsoft Word, highest fidelity) -> libreoffice (soffice, high fidelity) -> headless-html (docx -> HTML -> Paged.js -> headless Chromium from the Playwright cache; medium fidelity, approximate layout for complex elements, watermarks not drawn, TOC shown as placeholder). Images are saved under .docx-preview/<name>/page-N.png next to the document by default. Pagination of the renderer is authoritative for page numbers; the document text itself is not modified.",
+    description: 'Render selected pages of a Word document to PNG images so you can visually judge layout, styles, alignment, spacing and page breaks. This is a direct tool (not routed through Code Mode execute) and returns the PNGs as image attachments, so you can see them directly. The PNGs are also saved under .docx-preview/<name>/page-N.png next to the document by default; if an image is not visible in your context, call the read tool on its saved path (e.g. read {path: "demo/.docx-preview/report/page-1.png"}) to view it. Renderer chain (auto): word-com (Windows + Microsoft Word, highest fidelity) -> libreoffice (soffice, high fidelity) -> headless-html (docx -> HTML -> Paged.js -> headless Chromium from the Playwright cache; medium fidelity, approximate layout for complex elements, watermarks not drawn, TOC shown as placeholder). Pagination of the renderer is authoritative for page numbers; the document text itself is not modified.',
     input: {
       type: "object",
       properties: {
@@ -7183,11 +7178,16 @@ function createDocxTools({ baseDir, config } = {}) {
         truncated: res.truncated,
         ...res.truncated ? { truncationNote: `Requested ${res.requestedPages} pages but maxPages=${res.maxPages}; only the first ${res.pages.length} were rendered. Call again with 1-based pages to see the rest.` } : {},
         warnings: res.warnings?.length ? res.warnings : void 0,
-        note: "Each PNG is attached below. Use them to verify layout/styles; edit and render again after changes."
+        note: "PNG images are attached to this tool result (base64 image/png file parts). If you cannot see them in your context, call the read tool on each path in `saved` to view the page images, then edit and render again after changes."
       };
       const content = [
         { type: "text", text: JSON.stringify(summary, null, 2) },
-        ...files.map((f) => ({ type: "file", uri: toFileUrl(f.file), mime: "image/png", name: `page-${f.page}.png` }))
+        ...files.map((f) => ({
+          type: "file",
+          uri: `data:image/png;base64,${f.buffer.toString("base64")}`,
+          mime: "image/png",
+          name: `page-${f.page}.png`
+        }))
       ];
       return {
         content,
@@ -7228,7 +7228,8 @@ function createDocxPluginSetup({ createTools = createDocxTools, logger = console
         description: "Create, read, batch-edit (formatting-preserving), rewrite and visually verify Word documents (.docx; legacy .doc read-only). Typical loop: docx_create -> docx_append_markdown / docx_edit / docx_add_table / docx_add_image -> docx_read to verify structure and block indices -> docx_render_page to inspect the rendered pages as images and fix layout -> docx_export_pdf when a PDF is needed."
       });
       for (const tool of tools) {
-        editor.add({ ...tool, options: { namespace: "docx", codemode: true } });
+        const codemode = tool.name !== "render_page";
+        editor.add({ ...tool, options: { namespace: "docx", codemode } });
       }
     });
     logger?.log?.(`[opencode-docx-editor] loaded v${PLUGIN_VERSION} (namespace docx, ${tools.length} tools) from ${baseDir}`);

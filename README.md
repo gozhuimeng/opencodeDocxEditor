@@ -54,7 +54,7 @@ OpenCode V2 插件：用模型工具创建、读取、编辑、重写和视觉�
 | `docx_add_table` | 快捷方式：插入表格（首行为表头、加粗、浅色底、跨页重复）。 |
 | `docx_add_image` | 快捷方式：插入图片段落（本地路径 / 绝对路径 / http(s) URL / data URL；png、jpeg、gif、bmp、webp）。 |
 | `docx_export_pdf` | 高保真导出 PDF：Windows 优先调用本机 Microsoft Word（COM），否则使用 LibreOffice（`soffice --headless`）。 |
-| `docx_render_page` | 把指定页渲染为 PNG 图片附件返回（`pages`: `"1"`、`"2-4"`、`"1,3,5"`、`"all"`；`dpi` 默认 150；`maxPages` 默认 5）。图片默认保存到文档同目录 `.docx-preview/<名称>/page-N.png`。 |
+| `docx_render_page` | 把指定页渲染为 PNG 并以图片附件返回给模型（`pages`: `"1"`、`"2-4"`、`"1,3,5"`、`"all"`；`dpi` 默认 150；`maxPages` 默认 5）。以**直接工具**（`codemode: false`）注册，不经过 Code Mode 的 `execute`，保证图片附件进入模型上下文；图片同时保存到文档同目录 `.docx-preview/<名称>/page-N.png`，必要时可让模型用内置 `read` 工具读取这些路径查看。 |
 
 典型流程：
 
@@ -129,7 +129,8 @@ docx_create → docx_append_markdown / docx_edit / docx_add_table / docx_add_ima
 
 - **浏览器来源**：`browserPath` 选项 / `DOCX_BROWSER_EXECUTABLE` / `HBT_EXECUTABLE` → 用户级 Playwright 浏览器缓存（`chromium_headless_shell-*` 优先，其次 `chromium-*`；与 `headless-browser-toolkit` skill 共用同一份缓存，不会重复下载）→ 系统 Chrome / Edge / Chromium。找不到浏览器时直接报错并提示 `npx playwright install chromium --only-shell`（不会自动下载）。
 - `headless-html` 局限：复杂元素（文本框、浮动图形、艺术字、图表、水印）不绘制或为近似；目录显示为占位文本；公式显示为线性文本；页眉页脚渲染为文本、页码域正确；字体依赖系统已装字体（Linux/WSL 需装中文字体）。
-- 页面图以 `{type:"file", mime:"image/png", uri:"file://…"}` 形式随工具结果返回；模型需具备视觉输入能力才能“看到”图片，图片同时保存在磁盘供人工查看。
+- 页面图以 `{type:"file", mime:"image/png", uri:"data:image/png;base64,…"}` 形式随工具结果返回；模型需具备视觉输入能力才能“看到”图片，图片同时保存在磁盘供人工查看。
+- **为什么 `docx_render_page` 是直接工具**：OpenCode V2 中，在 Code Mode `execute` 里调用工具时只会把文本结果回传给模型，图片附件不会被转发；因此该工具以 `codemode: false` 注册为直接工具，其 `content` 中的图片文件块会作为附件进入模型上下文。若当前客户端/模型仍未展示图片，工具文本摘要会提示模型对 `saved` 中的 PNG 路径调用内置 `read` 工具（`read` 会把图片传给模型）。
 - 每次渲染后若文档被修改，下一次渲染会基于最新文件重新计算分页。
 
 ## 配置项

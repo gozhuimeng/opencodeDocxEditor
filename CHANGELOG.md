@@ -1,5 +1,33 @@
 # Changelog
 
+## 0.0.4
+
+Fixes from the Windows test round (issues 1-4 + cmd-window observation).
+
+- Word COM availability probe (issue 1):
+  - probe timeout is now 120s by default (config `timeoutMs` is honoured with a 60s floor) so a
+    cold-started Microsoft Word no longer times out at 45s;
+  - the probe prints `OK <version>` before calling `Quit`, and `OK` output counts as available
+    even when the PowerShell process exits slowly;
+  - timeouts and silent failures are never cached permanently (definite "Word not installed"
+    failures are cached for 60s only), so the auto chain recovers as soon as Word is ready;
+  - timeout results report a clear "Word COM probe timed out" reason instead of echoing `OK 16.0`.
+- `docx_export_pdf` (issues 2 and 3):
+  - missing output parent directories are created automatically before conversion;
+  - forced-but-unavailable renderers include the same `Hint:` text as `docx_render_page`
+    (`sofficePath` / `DOCX_SOFFICE_PATH`);
+  - the Word COM PowerShell script forces UTF-8 console output so localised errors are no longer
+    mojibake when surfaced.
+- `docx_add_image` / `insert_image` (issue 4): base64 data URLs are validated strictly
+  (base64 charset/length) and must decode to a real png/jpeg/gif/bmp/webp image; malformed data
+  URLs are rejected without touching the document.
+- Hint formatting: a single period before the `Hint:` line.
+- Windows console window flash mitigation: external processes are spawned with explicit
+  `windowsHide: true`, `detached: false`, `shell: false`; PowerShell probes/exports use
+  `-WindowStyle Hidden`. (Still to be verified on Windows.)
+- `headless-html`: skip `addStyleTag` when the margin override CSS is empty.
+- Tests: 31 total (Word probe interpretation, export directory creation + hint, strict data URL validation).
+
 ## 0.0.3
 
 - Fix page images not reaching the model (test report D2):

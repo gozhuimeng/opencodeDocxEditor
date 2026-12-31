@@ -192,7 +192,7 @@ export async function renderWithHeadlessHtml(options) {
         localCount: renderedCount,
         totalPages: pageCount,
       })
-      await page.addStyleTag({ content: overrideCss })
+      if (overrideCss.trim()) await page.addStyleTag({ content: overrideCss })
       for (const { global, local } of localWanted) {
         if (local > renderedCount) continue
         const locator = page.locator(".pagedjs_page").nth(local - 1)

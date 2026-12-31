@@ -12,6 +12,9 @@ import { createBlankPackage } from "../src/core/template.js"
 import { DocumentModel } from "../src/core/document.js"
 import { applyEditOps } from "../src/core/ops.js"
 import { buildDocxHtml } from "../src/core/render/docx-html.js"
+import { interpretWordProbe } from "../src/core/render/word-com.js"
+import { exportDocumentPdf } from "../src/core/render/index.js"
+import { findSoffice } from "../src/core/render/libreoffice.js"
 
 test("parsePageSpec parses single pages, ranges, lists, all, truncation and errors", () => {
   assert.deepEqual(parsePageSpec(undefined, 5, 5).pages, [1])
@@ -156,4 +159,53 @@ test("headless-html table rendering emits final rowspan/colspan and keeps merged
   assert.doesNotMatch(rows[1], /rowspan/)
   // Row 3 is unaffected and still has all three columns
   assert.equal((rows[2].match(/<td/g) || []).length, 3)
+})
+
+test("interpretWordProbe accepts OK output even after a slow exit and never reports OK as an error reason", () => {
+  const pick = (r) => ({ available: r.available, version: r.version, reason: r.reason, transient: r.transient })
+  assert.deepEqual(pick(interpretWordProbe({ code: 0, stdout: "OK 16.0\r\n", stderr: "", timedOut: false })), {
+    available: true,
+    version: "16.0",
+    reason: undefined,
+    transient: undefined,
+  })
+  // Cold-started Word printed OK but Quit hung until the probe timeout: still available.
+  const slow = interpretWordProbe({ code: -1, stdout: "OK 16.0", stderr: "", timedOut: true }, 120000)
+  assert.equal(slow.available, true)
+  assert.equal(slow.version, "16.0")
+  // Real timeout without OK: transient, clear reason (no misleading "OK ..." text).
+  const timeout = interpretWordProbe({ code: -1, stdout: "", stderr: "", timedOut: true }, 120000)
+  assert.equal(timeout.available, false)
+  assert.equal(timeout.transient, true)
+  assert.match(timeout.reason, /timed out after 120s/)
+  // Definite COM failure from the script.
+  const err = interpretWordProbe({ code: 1, stdout: "ERR Retrieving the COM class factory failed", stderr: "", timedOut: false })
+  assert.equal(err.available, false)
+  assert.equal(err.transient, undefined)
+  assert.match(err.reason, /COM class factory failed/)
+  // Silent failure reports the exit code.
+  const silent = interpretWordProbe({ code: 7, stdout: "", stderr: "", timedOut: false })
+  assert.equal(silent.available, false)
+  assert.match(silent.reason, /exit 7/)
+})
+
+test("exportDocumentPdf creates missing output parent directories and unavailable forced renderers include hints", async () => {
+  const dir = await makeTempDir()
+  const tools = createDocxTools({ baseDir: dir, config: {} })
+  const byName = new Map(tools.map((x) => [x.name, x]))
+  await byName.get("create").execute({ path: "a.docx" })
+  const outputPath = path.join(dir, "导出 结果", "nested", "报告 最终.pdf")
+  const noExporter = process.platform !== "win32" && !findSoffice({})
+  await assert.rejects(
+    () => exportDocumentPdf({ filePath: path.join(dir, "a.docx"), outputPath, config: {} }),
+    (error) => {
+      if (!(error instanceof DocxError) || error.code !== "ERENDERER") return false
+      if (noExporter) {
+        assert.match(error.hint || "", /sofficePath/)
+      }
+      return true
+    },
+  )
+  // The output directory is created before conversion is attempted (so Word/LibreOffice never sees an invalid path).
+  assert.ok(await exists(path.dirname(outputPath)))
 })

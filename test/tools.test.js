@@ -211,8 +211,17 @@ test("docx_export_pdf and docx_render_page report missing renderers clearly on t
   if (process.platform !== "win32" && !findSoffice({})) {
     await assert.rejects(
       () => call(tools, "export_pdf", { path: "a.docx", renderer: "libreoffice" }),
-      (error) => error instanceof DocxError && error.code === "ERENDERER" && /not available/i.test(error.message),
+      (error) =>
+        error instanceof DocxError &&
+        error.code === "ERENDERER" &&
+        /not available/i.test(error.message) &&
+        /Hint:/.test(error.message) &&
+        /sofficePath/.test(error.message),
     )
+    // tool_export_pdf also creates missing output parent directories before conversion (then fails for lack of a renderer here)
+    const nested = path.join("导出 结果", "报告 最终.pdf")
+    await assert.rejects(() => call(tools, "export_pdf", { path: "a.docx", outputPath: nested }), (error) => error instanceof DocxError)
+    assert.ok(await exists(path.join(dir, "导出 结果")))
     // auto mode error must include the remediation hint in the visible message
     await assert.rejects(
       () => call(tools, "export_pdf", { path: "a.docx" }),

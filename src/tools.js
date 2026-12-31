@@ -600,7 +600,8 @@ function withErrorHints(tools) {
         return await tool.execute(input, context)
       } catch (error) {
         if (error instanceof DocxError && error.hint && !String(error.message).includes("Hint:")) {
-          throw new DocxError(`${error.message}\nHint: ${error.hint}`, { code: error.code, cause: error })
+          const base = String(error.message).replace(/[.\s]+$/, "")
+          throw new DocxError(`${base}.\nHint: ${error.hint}`, { code: error.code, cause: error })
         }
         throw error
       }

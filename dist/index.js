@@ -3,7 +3,7 @@ import { Plugin } from "@opencode/plugin";
 
 // src/constants.js
 var PLUGIN_ID = "opencode-docx-editor";
-var PLUGIN_VERSION = "0.0.3";
+var PLUGIN_VERSION = "0.0.4";
 var NS = {
   w: "http://schemas.openxmlformats.org/wordprocessingml/2006/main",
   r: "http://schemas.openxmlformats.org/officeDocument/2006/relationships",
@@ -3024,10 +3024,6 @@ function extFromName(name) {
   if (!m) return null;
   return normalizeImageExt(m[1]);
 }
-function extFromMime(mime) {
-  const subtype = String(mime || "").toLowerCase().replace(/^image\//, "").split("+")[0];
-  return normalizeImageExt(subtype);
-}
 async function loadImage(src, baseDir) {
   const value = String(src ?? "").trim();
   if (!value) throw new DocxError("Empty image source.", { code: "EIMAGE" });
@@ -3040,12 +3036,15 @@ async function loadImage(src, baseDir) {
     }
     const mime = dataUrl[1].toLowerCase();
     const base64 = dataUrl[2].replace(/\s+/g, "");
-    const buffer2 = Buffer.from(base64, "base64");
-    if (!buffer2 || buffer2.length === 0) {
-      throw new DocxError(`Inline image data URL is empty or not valid base64 (${mime}).`, { code: "EIMAGE" });
+    if (!base64 || !/^[A-Za-z0-9+/]+={0,2}$/.test(base64) || base64.length % 4 === 1) {
+      throw new DocxError(`Inline image data URL is not valid base64 (${mime}).`, { code: "EIMAGE" });
     }
-    const ext2 = sniffImageExt(buffer2) ?? extFromMime(mime);
-    if (!ext2) throw new DocxError(`Unsupported inline image type "${mime}". Supported: png, jpeg, gif, bmp, webp.`, { code: "EIMAGE" });
+    const padded = base64.length % 4 === 0 ? base64 : base64 + "=".repeat(4 - base64.length % 4);
+    const buffer2 = Buffer.from(padded, "base64");
+    const ext2 = sniffImageExt(buffer2);
+    if (!ext2) {
+      throw new DocxError(`Data URL (${mime}) does not contain a valid png, jpeg, gif, bmp or webp image.`, { code: "EIMAGE" });
+    }
     return { buffer: buffer2, ext: ext2, name: `image.${ext2}` };
   }
   if (/^https?:\/\//i.test(value)) {
@@ -5157,6 +5156,8 @@ function runProcess(command, args, { timeoutMs = 12e4, cwd, env, signal } = {}) 
         cwd,
         env: env ? { ...process.env, ...env } : process.env,
         windowsHide: true,
+        detached: false,
+        shell: false,
         stdio: ["ignore", "pipe", "pipe"]
       });
     } catch (error) {
@@ -5342,31 +5343,59 @@ function findPowerShell(env = process.env, platform = process.platform) {
   }
   return findOnPath(["powershell.exe", "pwsh.exe", "powershell", "pwsh"], env, platform);
 }
+function interpretWordProbe(res, timeoutMs = 0) {
+  const stdout = String(res?.stdout ?? "").trim();
+  const stderr = String(res?.stderr ?? "").trim();
+  const okMatch = /(?:^|\n)\s*OK\s+(\S+)/.exec(stdout);
+  if (okMatch) return { available: true, version: okMatch[1] };
+  if (res?.timedOut) {
+    const seconds = timeoutMs > 0 ? ` after ${Math.round(timeoutMs / 1e3)}s` : "";
+    return { available: false, transient: true, reason: `Word COM probe timed out${seconds}` };
+  }
+  const errMatch = /(?:^|\n)\s*ERR\s+([\s\S]*)$/.exec(stdout);
+  if (errMatch) {
+    const reason = errMatch[1].trim().replace(/\s+/g, " ");
+    return { available: false, reason: (reason || "Word COM unavailable").slice(0, 300) };
+  }
+  const detail = (stderr || stdout).replace(/\s+/g, " ").slice(0, 300);
+  return { available: false, reason: detail || `PowerShell exit ${res?.code ?? "unknown"}` };
+}
 async function isWordComAvailable(config = {}, env = process.env, platform = process.platform) {
   if (platform !== "win32") return { available: false, reason: "not-windows" };
   if (config.disableWordCom === true) return { available: false, reason: "disabled" };
   const key = `${platform}:${env.SystemRoot || ""}`;
-  if (cachedAvailability && cachedAvailability.key === key) return cachedAvailability.value;
+  const now = Date.now();
+  if (cachedAvailability && cachedAvailability.key === key && (cachedAvailability.expiresAt === null || now < cachedAvailability.expiresAt)) {
+    return cachedAvailability.value;
+  }
   const ps = findPowerShell(env, platform);
+  const probeTimeoutMs = Number(config.timeoutMs) > 0 ? Math.max(6e4, Number(config.timeoutMs)) : 12e4;
   if (!ps) {
-    const value2 = { available: false, reason: "no-powershell" };
-    cachedAvailability = { key, value: value2 };
+    const value2 = { available: false, reason: "PowerShell was not found (needed to automate Microsoft Word)" };
+    cachedAvailability = { key, value: value2, expiresAt: now + 6e4 };
     return value2;
   }
-  const script = "$ErrorActionPreference='Stop'; try { $w = New-Object -ComObject Word.Application; $v = $w.Version; $w.Quit(); [Console]::Out.Write('OK ' + $v) } catch { [Console]::Out.Write('ERR ' + $_.Exception.Message); exit 1 }";
-  const res = await runProcess(ps, ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script], {
-    timeoutMs: 45e3,
-    env
-  });
-  const ok = res.code === 0 && /^OK\s/.test(res.stdout.trim());
-  const value = ok ? { available: true, version: res.stdout.trim().slice(3), powershell: ps } : { available: false, reason: (res.stdout + res.stderr).trim().slice(0, 300) || "word-not-installed", powershell: ps };
-  cachedAvailability = { key, value };
+  const script = "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; $ErrorActionPreference='Stop'; try { $w = New-Object -ComObject Word.Application; $v = $w.Version; [Console]::Out.Write('OK ' + $v); try { $w.Quit() } catch {} } catch { [Console]::Out.Write('ERR ' + $_.Exception.Message); exit 1 }";
+  const res = await runProcess(
+    ps,
+    ["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-ExecutionPolicy", "Bypass", "-Command", script],
+    { timeoutMs: probeTimeoutMs, env }
+  );
+  const parsed = interpretWordProbe(res, probeTimeoutMs);
+  const value = { ...parsed, powershell: ps };
+  if (parsed.available) {
+    cachedAvailability = { key, value, expiresAt: null };
+  } else if (parsed.transient || !String((res.stdout || "") + (res.stderr || "")).trim()) {
+    cachedAvailability = null;
+  } else {
+    cachedAvailability = { key, value, expiresAt: now + 6e4 };
+  }
   return value;
 }
 async function convertWithWordCom(options) {
   const { inputPath, outputPath } = options;
   const timeoutMs = options.timeoutMs ?? 18e4;
-  const availability = await isWordComAvailable({}, process.env, process.platform);
+  const availability = await isWordComAvailable({ timeoutMs: options.timeoutMs }, process.env, process.platform);
   if (!availability.available) {
     throw new DocxError(`Microsoft Word COM automation is unavailable (${availability.reason || "unknown reason"}).`, {
       code: "EWORDCOM"
@@ -5379,6 +5408,7 @@ async function convertWithWordCom(options) {
   [Parameter(Mandatory = $true)][string]$OutputPath
 )
 $ErrorActionPreference = 'Stop'
+try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch {}
 $word = $null
 $doc = $null
 try {
@@ -5406,6 +5436,8 @@ try {
       [
         "-NoProfile",
         "-NonInteractive",
+        "-WindowStyle",
+        "Hidden",
         "-ExecutionPolicy",
         "Bypass",
         "-File",
@@ -6448,7 +6480,7 @@ async function renderWithHeadlessHtml(options) {
         localCount: renderedCount,
         totalPages: pageCount
       });
-      await page.addStyleTag({ content: overrideCss });
+      if (overrideCss.trim()) await page.addStyleTag({ content: overrideCss });
       for (const { global, local } of localWanted) {
         if (local > renderedCount) continue;
         const locator = page.locator(".pagedjs_page").nth(local - 1);
@@ -6466,6 +6498,15 @@ async function renderWithHeadlessHtml(options) {
 // src/core/render/index.js
 var ALL_RENDERERS = ["word-com", "libreoffice", "headless-html"];
 var PDF_RENDERERS = ["word-com", "libreoffice"];
+function rendererUnavailableHint(name) {
+  if (name === "headless-html") {
+    return "Install a browser with `npx playwright install chromium --only-shell` or set the browserPath option / DOCX_BROWSER_EXECUTABLE env var.";
+  }
+  if (name === "libreoffice") {
+    return "Install LibreOffice or set the sofficePath option / DOCX_SOFFICE_PATH env var.";
+  }
+  return "Microsoft Word COM is only available on Windows with desktop Word installed.";
+}
 function normalizeRenderConfig(options = {}) {
   const raw = options && typeof options === "object" ? options : {};
   const order = Array.isArray(raw.rendererOrder) ? raw.rendererOrder.filter((name) => ALL_RENDERERS.includes(name)) : ALL_RENDERERS;
@@ -6580,7 +6621,7 @@ async function renderDocumentPages(options) {
       if (requestedRenderer) {
         throw new DocxError(`Renderer "${name}" is not available: ${status.reason || "unavailable"}.`, {
           code: "ERENDERER",
-          hint: name === "headless-html" ? "Install a browser with `npx playwright install chromium --only-shell` or set the browserPath option." : name === "libreoffice" ? "Install LibreOffice or set the sofficePath option / DOCX_SOFFICE_PATH env var." : "Microsoft Word COM is only available on Windows with desktop Word installed."
+          hint: rendererUnavailableHint(name)
         });
       }
       continue;
@@ -6656,6 +6697,13 @@ async function exportDocumentPdf(options) {
     throw new DocxError(`Unknown PDF renderer "${requestedRenderer}". Use auto, word-com or libreoffice.`, { code: "EARGS" });
   }
   await ensureInputExists(options.filePath);
+  try {
+    await fsp3.mkdir(path9.dirname(options.outputPath), { recursive: true });
+  } catch (error) {
+    throw new DocxError(`Cannot create output directory "${path9.dirname(options.outputPath)}": ${errorMessage(error)}`, {
+      code: "EOUTPUT"
+    });
+  }
   const order = requestedRenderer ? [requestedRenderer] : config.pdfRendererOrder;
   const unavailable = [];
   const failures = [];
@@ -6664,7 +6712,10 @@ async function exportDocumentPdf(options) {
     if (!status.available) {
       unavailable.push(`${name}: ${status.reason || "unavailable"}`);
       if (requestedRenderer) {
-        throw new DocxError(`Renderer "${name}" is not available: ${status.reason || "unavailable"}.`, { code: "ERENDERER" });
+        throw new DocxError(`Renderer "${name}" is not available: ${status.reason || "unavailable"}.`, {
+          code: "ERENDERER",
+          hint: rendererUnavailableHint(name)
+        });
       }
       continue;
     }
@@ -7205,7 +7256,8 @@ function withErrorHints(tools) {
         return await tool.execute(input, context);
       } catch (error) {
         if (error instanceof DocxError && error.hint && !String(error.message).includes("Hint:")) {
-          throw new DocxError(`${error.message}
+          const base = String(error.message).replace(/[.\s]+$/, "");
+          throw new DocxError(`${base}.
 Hint: ${error.hint}`, { code: error.code, cause: error });
         }
         throw error;

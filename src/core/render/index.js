@@ -12,6 +12,16 @@ import { renderWithHeadlessHtml } from "./headless-html.js"
 const ALL_RENDERERS = ["word-com", "libreoffice", "headless-html"]
 const PDF_RENDERERS = ["word-com", "libreoffice"]
 
+function rendererUnavailableHint(name) {
+  if (name === "headless-html") {
+    return "Install a browser with `npx playwright install chromium --only-shell` or set the browserPath option / DOCX_BROWSER_EXECUTABLE env var."
+  }
+  if (name === "libreoffice") {
+    return "Install LibreOffice or set the sofficePath option / DOCX_SOFFICE_PATH env var."
+  }
+  return "Microsoft Word COM is only available on Windows with desktop Word installed."
+}
+
 export function normalizeRenderConfig(options = {}) {
   const raw = options && typeof options === "object" ? options : {}
   const order = Array.isArray(raw.rendererOrder)
@@ -153,12 +163,7 @@ export async function renderDocumentPages(options) {
       if (requestedRenderer) {
         throw new DocxError(`Renderer "${name}" is not available: ${status.reason || "unavailable"}.`, {
           code: "ERENDERER",
-          hint:
-            name === "headless-html"
-              ? "Install a browser with `npx playwright install chromium --only-shell` or set the browserPath option."
-              : name === "libreoffice"
-                ? "Install LibreOffice or set the sofficePath option / DOCX_SOFFICE_PATH env var."
-                : "Microsoft Word COM is only available on Windows with desktop Word installed.",
+          hint: rendererUnavailableHint(name),
         })
       }
       continue
@@ -242,6 +247,13 @@ export async function exportDocumentPdf(options) {
     throw new DocxError(`Unknown PDF renderer "${requestedRenderer}". Use auto, word-com or libreoffice.`, { code: "EARGS" })
   }
   await ensureInputExists(options.filePath)
+  try {
+    await fsp.mkdir(path.dirname(options.outputPath), { recursive: true })
+  } catch (error) {
+    throw new DocxError(`Cannot create output directory "${path.dirname(options.outputPath)}": ${errorMessage(error)}`, {
+      code: "EOUTPUT",
+    })
+  }
   const order = requestedRenderer ? [requestedRenderer] : config.pdfRendererOrder
   const unavailable = []
   const failures = []
@@ -250,7 +262,10 @@ export async function exportDocumentPdf(options) {
     if (!status.available) {
       unavailable.push(`${name}: ${status.reason || "unavailable"}`)
       if (requestedRenderer) {
-        throw new DocxError(`Renderer "${name}" is not available: ${status.reason || "unavailable"}.`, { code: "ERENDERER" })
+        throw new DocxError(`Renderer "${name}" is not available: ${status.reason || "unavailable"}.`, {
+          code: "ERENDERER",
+          hint: rendererUnavailableHint(name),
+        })
       }
       continue
     }

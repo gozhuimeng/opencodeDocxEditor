@@ -6,7 +6,7 @@ import crypto from "node:crypto"
 import { DocxError } from "../../errors.js"
 import { runProcess, findOnPath } from "./process.js"
 
-let cachedAvailability = null
+let cachedAvailability = null // { key, value, expiresAt: number | null }
 
 function findPowerShell(env = process.env, platform = process.platform) {
   if (platform !== "win32") return null
@@ -20,30 +20,73 @@ function findPowerShell(env = process.env, platform = process.platform) {
   return findOnPath(["powershell.exe", "pwsh.exe", "powershell", "pwsh"], env, platform)
 }
 
+/**
+ * Interpret a finished (or timed out) Word COM availability probe.
+ * A cold-started Word can take tens of seconds; if it already printed `OK <version>`
+ * we treat Word as available even when the process was slow to exit (e.g. Quit hangs).
+ * @param {{ code?: number, stdout?: string, stderr?: string, timedOut?: boolean }} res
+ * @param {number} [timeoutMs]
+ */
+export function interpretWordProbe(res, timeoutMs = 0) {
+  const stdout = String(res?.stdout ?? "").trim()
+  const stderr = String(res?.stderr ?? "").trim()
+  const okMatch = /(?:^|\n)\s*OK\s+(\S+)/.exec(stdout)
+  if (okMatch) return { available: true, version: okMatch[1] }
+  if (res?.timedOut) {
+    const seconds = timeoutMs > 0 ? ` after ${Math.round(timeoutMs / 1000)}s` : ""
+    return { available: false, transient: true, reason: `Word COM probe timed out${seconds}` }
+  }
+  const errMatch = /(?:^|\n)\s*ERR\s+([\s\S]*)$/.exec(stdout)
+  if (errMatch) {
+    const reason = errMatch[1].trim().replace(/\s+/g, " ")
+    return { available: false, reason: (reason || "Word COM unavailable").slice(0, 300) }
+  }
+  const detail = (stderr || stdout).replace(/\s+/g, " ").slice(0, 300)
+  return { available: false, reason: detail || `PowerShell exit ${res?.code ?? "unknown"}` }
+}
+
 /** Check whether desktop Microsoft Word COM automation is usable (Windows only). */
 export async function isWordComAvailable(config = {}, env = process.env, platform = process.platform) {
   if (platform !== "win32") return { available: false, reason: "not-windows" }
   if (config.disableWordCom === true) return { available: false, reason: "disabled" }
   const key = `${platform}:${env.SystemRoot || ""}`
-  if (cachedAvailability && cachedAvailability.key === key) return cachedAvailability.value
+  const now = Date.now()
+  if (
+    cachedAvailability &&
+    cachedAvailability.key === key &&
+    (cachedAvailability.expiresAt === null || now < cachedAvailability.expiresAt)
+  ) {
+    return cachedAvailability.value
+  }
   const ps = findPowerShell(env, platform)
+  const probeTimeoutMs = Number(config.timeoutMs) > 0 ? Math.max(60000, Number(config.timeoutMs)) : 120000
   if (!ps) {
-    const value = { available: false, reason: "no-powershell" }
-    cachedAvailability = { key, value }
+    const value = { available: false, reason: "PowerShell was not found (needed to automate Microsoft Word)" }
+    cachedAvailability = { key, value, expiresAt: now + 60000 }
     return value
   }
+  // Print OK before Quit so a slow shutdown never loses the probe result.
   const script =
-    "$ErrorActionPreference='Stop'; try { $w = New-Object -ComObject Word.Application; $v = $w.Version; $w.Quit(); " +
-    "[Console]::Out.Write('OK ' + $v) } catch { [Console]::Out.Write('ERR ' + $_.Exception.Message); exit 1 }"
-  const res = await runProcess(ps, ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script], {
-    timeoutMs: 45000,
-    env,
-  })
-  const ok = res.code === 0 && /^OK\s/.test(res.stdout.trim())
-  const value = ok
-    ? { available: true, version: res.stdout.trim().slice(3), powershell: ps }
-    : { available: false, reason: (res.stdout + res.stderr).trim().slice(0, 300) || "word-not-installed", powershell: ps }
-  cachedAvailability = { key, value }
+    "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; $ErrorActionPreference='Stop'; " +
+    "try { $w = New-Object -ComObject Word.Application; $v = $w.Version; [Console]::Out.Write('OK ' + $v); " +
+    "try { $w.Quit() } catch {} } catch { [Console]::Out.Write('ERR ' + $_.Exception.Message); exit 1 }"
+  const res = await runProcess(
+    ps,
+    ["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-ExecutionPolicy", "Bypass", "-Command", script],
+    { timeoutMs: probeTimeoutMs, env },
+  )
+  const parsed = interpretWordProbe(res, probeTimeoutMs)
+  const value = { ...parsed, powershell: ps }
+  if (parsed.available) {
+    // A successful probe stays valid for the lifetime of the process.
+    cachedAvailability = { key, value, expiresAt: null }
+  } else if (parsed.transient || !String((res.stdout || "") + (res.stderr || "")).trim()) {
+    // Timeouts and silent failures are transient (cold start, antivirus, ...): never cache them.
+    cachedAvailability = null
+  } else {
+    // Definite failures (e.g. Word not installed) are cached briefly so repeated calls stay fast.
+    cachedAvailability = { key, value, expiresAt: now + 60000 }
+  }
   return value
 }
 
@@ -54,7 +97,7 @@ export async function isWordComAvailable(config = {}, env = process.env, platfor
 export async function convertWithWordCom(options) {
   const { inputPath, outputPath } = options
   const timeoutMs = options.timeoutMs ?? 180000
-  const availability = await isWordComAvailable({}, process.env, process.platform)
+  const availability = await isWordComAvailable({ timeoutMs: options.timeoutMs }, process.env, process.platform)
   if (!availability.available) {
     throw new DocxError(`Microsoft Word COM automation is unavailable (${availability.reason || "unknown reason"}).`, {
       code: "EWORDCOM",
@@ -67,6 +110,7 @@ export async function convertWithWordCom(options) {
   [Parameter(Mandatory = $true)][string]$OutputPath
 )
 $ErrorActionPreference = 'Stop'
+try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch {}
 $word = $null
 $doc = $null
 try {
@@ -94,6 +138,8 @@ try {
       [
         "-NoProfile",
         "-NonInteractive",
+        "-WindowStyle",
+        "Hidden",
         "-ExecutionPolicy",
         "Bypass",
         "-File",

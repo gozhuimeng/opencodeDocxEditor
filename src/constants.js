@@ -1,5 +1,5 @@
 export const PLUGIN_ID = "opencode-docx-editor"
-export const PLUGIN_VERSION = "0.0.3"
+export const PLUGIN_VERSION = "0.0.4"
 
 export const NS = {
   w: "http://schemas.openxmlformats.org/wordprocessingml/2006/main",

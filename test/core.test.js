@@ -1,0 +1,329 @@
+import test from "node:test"
+import assert from "node:assert/strict"
+import fs from "node:fs/promises"
+import path from "node:path"
+import mammoth from "mammoth"
+import { createBlankPackage } from "../src/core/template.js"
+import { DocumentModel } from "../src/core/document.js"
+import { applyEditOps } from "../src/core/ops.js"
+import { describeDocx } from "../src/core/read.js"
+import { parseMarkdown } from "../src/core/markdown.js"
+import { renderBlocks } from "../src/core/ooxml/convert.js"
+import { getContentWidthTwips, readPageSetup } from "../src/core/page.js"
+import { readNumberingMap } from "../src/core/ooxml/numbering.js"
+import { latexToOmmlXml, ommlToText } from "../src/core/ooxml/formula.js"
+import { parseXml } from "../src/core/xml.js"
+import { writeDocxWithBackup } from "../src/core/backup.js"
+import { makePngBuffer, makeTempDir, exists } from "./support/helpers.js"
+
+async function newModel(dir, name = "doc.docx") {
+  const pkg = await createBlankPackage()
+  return DocumentModel.fromPackage(pkg, path.join(dir, name))
+}
+
+async function appendMarkdown(model, markdown, baseDir) {
+  const ctx = {
+    pkg: model.pkg,
+    doc: model.doc,
+    partPath: "word/document.xml",
+    baseDir,
+    maxWidthTwips: getContentWidthTwips(model.bodySectPr()),
+  }
+  const elements = await renderBlocks(parseMarkdown(markdown), ctx)
+  model.insertElements(elements, null)
+  return elements.length
+}
+
+test("blank template creates a valid single-section A4 document and can be re-opened", async () => {
+  const dir = await makeTempDir()
+  const pkg = await createBlankPackage()
+  const file = path.join(dir, "blank.docx")
+  await fs.writeFile(file, await pkg.toBuffer())
+  const model = await DocumentModel.load(file)
+  assert.equal(model.blockCount(), 0)
+  const sections = model.sections()
+  assert.equal(sections.length, 1)
+  const info = readPageSetup(sections[0].sectPr)
+  assert.equal(info.size.name, "A4")
+  assert.equal(info.size.orientation, "portrait")
+  assert.equal(info.margins.top, 2.54)
+})
+
+test("markdown rendering covers headings, lists, tables, quotes, code, links, images and formulas", async () => {
+  const dir = await makeTempDir()
+  const model = await newModel(dir)
+  const png = await makePngBuffer()
+  await fs.writeFile(path.join(dir, "pic.png"), png)
+  const md = [
+    "# 项目报告",
+    "",
+    "正文 **加粗** *斜体* `code` [链接](https://example.com) ![图](pic.png){width=4cm}。",
+    "",
+    "## 列表",
+    "",
+    "- 第一项",
+    "- 第二项",
+    "  - 嵌套项",
+    "",
+    "1. 有序一",
+    "2. 有序二",
+    "",
+    "| 名称 | 数量 |",
+    "| --- | ---: |",
+    "| 苹果 | 2 |",
+    "",
+    "> 引用段落",
+    "",
+    "```js",
+    "const x = 1",
+    "```",
+    "",
+    "$$\\frac{a}{b} + \\sqrt{x^2}$$",
+  ].join("\n")
+  const count = await appendMarkdown(model, md, dir)
+  assert.ok(count >= 12)
+  const buf = await model.pkg.toBuffer()
+  const file = path.join(dir, "rich.docx")
+  await fs.writeFile(file, buf)
+  const reloaded = await DocumentModel.load(file)
+  const text = await describeDocx(reloaded, { detail: "text" })
+  assert.match(text, /\[1\] H1: 项目报告/)
+  assert.match(text, /\[2\] P: 正文 加粗 斜体 code 链接 \[image:图\]。/)
+  assert.match(text, /\[3\] H2: 列表/)
+  assert.match(text, /\[4\] List \[list level=1 bullet\]: 第一项/)
+  assert.match(text, /\[6\] List \[list level=2 bullet\]: 嵌套项/)
+  assert.match(text, /TABLE 2x2/)
+  assert.match(text, /\| 苹果 \| 2 \|/)
+  assert.match(text, /Quote: 引用段落/)
+  assert.match(text, /const x = 1/)
+  assert.match(text, /images: 1/)
+
+  // Images registered as media + relationship + content type
+  assert.ok(reloaded.pkg.has("word/media/image1.png"))
+  const rels = await reloaded.pkg.getRels("word/document.xml")
+  assert.ok(rels.some((r) => r.type.endsWith("/image") && r.target === "media/image1.png"))
+  assert.ok(rels.some((r) => r.type.endsWith("/hyperlink") && r.target === "https://example.com"))
+
+  // Numbering definitions exist for the bullet + decimal lists
+  const numbering = readNumberingMap(reloaded.pkg)
+  assert.ok(numbering.size >= 3)
+
+  // Independent parser (mammoth) can read the package without structural errors
+  const mammothResult = await mammoth.extractRawText({ buffer: buf })
+  assert.match(mammothResult.value, /项目报告/)
+  assert.match(mammothResult.value, /苹果/)
+  const structural = mammothResult.messages.filter((m) => !/oMath/i.test(m.message))
+  assert.deepEqual(structural, [])
+})
+
+test("edit ops: replace/format text, styles, paragraph updates and deletion", async () => {
+  const dir = await makeTempDir()
+  const model = await newModel(dir)
+  await appendMarkdown(model, "# 标题\n\n这是**加粗**和斜体文本。\n\n待删除段落\n\n最后一段", dir)
+  const results = await applyEditOps(model, [
+    { op: "replace_text", find: "斜体", replace: "斜体X" },
+    { op: "replace_text", regex: "^这是(.*)$", replace: "开头：$1", index: 2, matchCase: false },
+    { op: "format_text", index: 2, find: "开头", formatting: { bold: true, color: "FF0000" } },
+    { op: "insert_heading", index: 3, level: 2, text: "插入的小标题" },
+    { op: "delete_block", index: 4 },
+    { op: "update_paragraph", index: 4, markdown: "更新后的段落 **重点**", align: "center" },
+    { op: "set_paragraph_style", index: 4, style: "Quote", shading: "F2F2F2" },
+    { op: "insert_paragraph", index: "end", text: "补充一句", bold: true, italic: true },
+  ])
+  assert.equal(results[0].replaced, 1)
+  assert.equal(results[1].replaced, 1)
+  assert.ok(results[2].paragraphsTouched >= 1)
+  const file = path.join(dir, "edited.docx")
+  await fs.writeFile(file, await model.pkg.toBuffer())
+  const reloaded = await DocumentModel.load(file)
+  const text = await describeDocx(reloaded, { detail: "text", include: [] })
+  assert.match(text, /开头：加粗和斜体X文本。/)
+  assert.doesNotMatch(text, /待删除段落/)
+  assert.match(text, /更新后的段落 重点/)
+  assert.match(text, /补充一句/)
+  assert.match(text, /\[3\] H2: 插入的小标题/)
+  assert.match(text, /Quote: 更新后的段落 重点/)
+})
+
+test("replace_text with trackChanges produces w:ins / w:del and keeps formatting runs", async () => {
+  const dir = await makeTempDir()
+  const model = await newModel(dir)
+  await appendMarkdown(model, "第一段 旧词 结尾。", dir)
+  const res = await applyEditOps(model, [{ op: "replace_text", find: "旧词", replace: "新词", trackChanges: true, author: "tester" }])
+  assert.equal(res[0].tracked, 1)
+  const doc = model.doc
+  const ins = Array.from(doc.getElementsByTagName("w:ins"))
+  const del = Array.from(doc.getElementsByTagName("w:del"))
+  assert.equal(ins.length, 1)
+  assert.equal(del.length, 1)
+  assert.equal(ins[0].getAttribute("w:author"), "tester")
+  assert.equal(del[0].getElementsByTagName("w:delText")[0].textContent, "旧词")
+  const text = await describeDocx(model, { include: [] })
+  assert.match(text, /第一段 新词 结尾。/)
+})
+
+test("table operations: insert, update cell, add/delete rows, merge cells", async () => {
+  const dir = await makeTempDir()
+  const model = await newModel(dir)
+  await model.pkg.toBuffer()
+  await applyEditOps(model, [
+    { op: "insert_table", rows: [["A", "B", "C"], ["1", "2", "3"], ["4", "5", "6"]], header: true },
+    { op: "update_table_cell", index: 1, row: 2, col: 2, markdown: "**two**" },
+    { op: "add_table_row", index: 1, values: ["7", "8", "9"] },
+    { op: "delete_table_row", index: 1, row: 3 },
+    { op: "merge_table_cells", index: 1, row: 1, col: 1, rowSpan: 2, colSpan: 2 },
+  ])
+  const tbl = model.blockAt(1)
+  assert.equal(tbl.tagName, "w:tbl")
+  const trs = Array.from(tbl.getElementsByTagName("w:tr"))
+  assert.equal(trs.length, 3)
+  const firstRowCells = trs[0].childNodes
+  let tcCount = 0
+  for (let i = 0; i < firstRowCells.length; i += 1) if (firstRowCells[i].tagName === "w:tc") tcCount += 1
+  assert.equal(tcCount, 2)
+  const gridSpan = tbl.getElementsByTagName("w:gridSpan")[0]
+  assert.equal(gridSpan.getAttribute("w:val"), "2")
+  assert.ok(tbl.getElementsByTagName("w:vMerge").length >= 1)
+  const text = await describeDocx(model, { include: [] })
+  assert.match(text, /two/)
+  assert.match(text, /\| 7 \| 8 \| 9 \|/)
+})
+
+test("headers, footers, page numbers, sections and page setup", async () => {
+  const dir = await makeTempDir()
+  const model = await newModel(dir)
+  await appendMarkdown(model, "# 第一节\n\n正文一\n\n第二节内容\n\n更多内容", dir)
+  await applyEditOps(model, [
+    { op: "set_header", content: "页眉：{{page}} / {{pages}}", type: "default" },
+    { op: "set_footer", content: "机密文件", type: "default" },
+    { op: "insert_section", index: 4, type: "nextPage", page: { orientation: "landscape", margins: { left: 1, right: 1 } } },
+    { op: "set_page_setup", section: 1, margins: { top: 2, bottom: 2 } },
+    { op: "set_header", content: "第二节页眉", section: 2, type: "default" },
+    { op: "set_footer", content: "", section: 2 },
+    { op: "set_watermark", text: "内部资料" },
+  ], { baseDir: dir })
+  const file = path.join(dir, "layout.docx")
+  await fs.writeFile(file, await model.pkg.toBuffer())
+  const reloaded = await DocumentModel.load(file)
+  const sections = reloaded.sections()
+  assert.equal(sections.length, 2)
+  const s1 = readPageSetup(sections[0].sectPr)
+  const s2 = readPageSetup(sections[1].sectPr)
+  assert.equal(s1.size.orientation, "portrait")
+  assert.equal(s1.margins.top, 2)
+  assert.equal(s2.size.orientation, "landscape")
+  assert.equal(s2.margins.left, 1)
+  assert.equal(s2.margins.top, 2.54) // section 2 keeps the original top/bottom margins
+  const text = await describeDocx(reloaded, { include: ["headers", "footers", "sections"] })
+  assert.match(text, /页眉：\{\{PAGE\}\} \/ \{\{NUMPAGES\}\}/)
+  assert.match(text, /第二节页眉/)
+  assert.match(text, /机密文件/)
+  assert.match(text, /word\/footer2\.xml\): \(empty\)/)
+  // watermark lives in header part as VML textpath
+  assert.ok(Array.from(reloaded.pkg.xml("word/header1.xml").getElementsByTagName("v:textpath")).some((n) => n.getAttribute("string") === "内部资料"))
+  // section 1 uses header1, section 2 uses a different header part (header2)
+  assert.ok(reloaded.pkg.has("word/header2.xml"))
+  // header/footer parts have content types and rels
+  const ct = reloaded.pkg.contentTypesDoc()
+  const overrides = Array.from(ct.getElementsByTagName("Override")).map((n) => n.getAttribute("PartName"))
+  assert.ok(overrides.includes("/word/header1.xml"))
+  assert.ok(overrides.includes("/word/header2.xml"))
+})
+
+test("comments, footnotes, bookmarks and TOC", async () => {
+  const dir = await makeTempDir()
+  const model = await newModel(dir)
+  await appendMarkdown(model, "# 标题\n\n第一段有目标文字。\n\n第二段。", dir)
+  await applyEditOps(model, [
+    { op: "add_bookmark", index: 2, name: "target", find: "目标" },
+    { op: "add_comment", index: 2, find: "目标", comment: "请复核这里", author: "reviewer" },
+    { op: "add_footnote", index: 2, find: "文字", footnote: "脚注 **内容**" },
+    { op: "insert_toc", index: 2 },
+  ], { baseDir: dir })
+  const file = path.join(dir, "review.docx")
+  await fs.writeFile(file, await model.pkg.toBuffer())
+  const reloaded = await DocumentModel.load(file)
+  const text = await describeDocx(reloaded, { include: ["comments", "footnotes"] })
+  assert.match(text, /Comments \(1\):/)
+  assert.match(text, /#0 \[reviewer.*\]: 请复核这里/)
+  assert.match(text, /Footnotes \(1\):/)
+  assert.match(text, /\[\^1\]: 脚注 内容/)
+  assert.match(text, /TOC \\o "1-3"/)
+  const doc = reloaded.doc
+  assert.equal(doc.getElementsByTagName("w:bookmarkStart")[0].getAttribute("w:name"), "target")
+  // comments part is registered
+  const rels = await reloaded.pkg.getRels("word/document.xml")
+  assert.ok(rels.some((r) => r.type.endsWith("/comments")))
+  assert.ok(rels.some((r) => r.type.endsWith("/footnotes")))
+  // updateFields set so Word refreshes the TOC on open
+  const settings = reloaded.pkg.xml("word/settings.xml")
+  assert.ok(settings.getElementsByTagName("w:updateFields").length === 1)
+  // XML parts are well-formed
+  for (const part of ["word/comments.xml", "word/footnotes.xml", "word/document.xml"]) {
+    const xmlText = await reloaded.pkg.readText(part)
+    assert.doesNotThrow(() => parseXml(xmlText, part))
+  }
+})
+
+test("rewrite copies page setup and rebuilds content from markdown", async () => {
+  const dir = await makeTempDir()
+  const pkg = await createBlankPackage({ page: { orientation: "landscape", margins: { left: 1.5, right: 1.5 } } })
+  const model = await DocumentModel.fromPackage(pkg, path.join(dir, "src.docx"))
+  await appendMarkdown(model, "旧内容", dir)
+  const src = path.join(dir, "src.docx")
+  await fs.writeFile(src, await pkg.toBuffer())
+  // emulate docx_rewrite via tools in tools.test.js; here check DocumentModel + page setup copy logic basic
+  const reloaded = await DocumentModel.load(src)
+  const info = readPageSetup(reloaded.bodySectPr())
+  assert.equal(info.size.orientation, "landscape")
+  assert.equal(info.margins.left, 1.5)
+})
+
+test("LaTeX to OMML produces readable structure for common constructs", () => {
+  const xml = latexToOmmlXml("\\frac{a}{b} + \\sqrt{x^2} + \\sum_{i=1}^{n} i", false)
+  assert.match(xml, /<m:oMath>/)
+  assert.match(xml, /<m:f>/)
+  assert.match(xml, /<m:rad>/)
+  assert.match(xml, /<m:nary>/)
+  assert.match(xml, /<m:sSup>/)
+  const doc = parseXml(`<root xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math">${xml}</root>`)
+  const text = ommlToText(doc.documentElement)
+  assert.match(text, /\(a\)\/\(b\)/)
+  assert.match(text, /√\(x\^2\)/)
+  const display = latexToOmmlXml("E = mc^2", true)
+  assert.match(display, /<m:oMathPara>/)
+  const matrix = latexToOmmlXml("\\begin{pmatrix} a & b \\\\ c & d \\end{pmatrix}", false)
+  assert.match(matrix, /<m:m>/)
+})
+
+test("writeDocxWithBackup keeps a .bak copy of the previous version", async () => {
+  const dir = await makeTempDir()
+  const file = path.join(dir, "f.docx")
+  await fs.writeFile(file, Buffer.from("v1"))
+  const res = await writeDocxWithBackup(file, Buffer.from("v2"))
+  assert.equal(res.backupPath, `${file}.bak`)
+  assert.equal(await fs.readFile(file, "utf8"), "v2")
+  assert.equal(await fs.readFile(`${file}.bak`, "utf8"), "v1")
+  const again = await writeDocxWithBackup(file, Buffer.from("v3"))
+  assert.equal(again.backupPath, `${file}.bak`)
+  assert.equal(await fs.readFile(`${file}.bak`, "utf8"), "v2")
+  assert.ok(await exists(`${file}.bak`))
+  assert.equal(await fs.readFile(file, "utf8"), "v3")
+})
+
+test("new numbering definitions are appended cleanly to existing numbering parts", async () => {
+  const dir = await makeTempDir()
+  const model = await newModel(dir)
+  await appendMarkdown(model, "- a\n- b\n\n1. x\n2. y\n\n- c", dir)
+  const numbering = readNumberingMap(model.pkg)
+  const bulletNums = [...numbering.values()].filter((v) => v.levels[0]?.numFmt === "bullet")
+  const decimalNums = [...numbering.values()].filter((v) => v.levels[0]?.numFmt === "decimal")
+  assert.ok(bulletNums.length >= 1)
+  assert.ok(decimalNums.length >= 1)
+  const file = path.join(dir, "lists.docx")
+  await fs.writeFile(file, await model.pkg.toBuffer())
+  const reloaded = await DocumentModel.load(file)
+  const docText = await describeDocx(reloaded, { include: [] })
+  assert.match(docText, /List \[list level=1 bullet\]: a/)
+  assert.match(docText, /List \[list level=1 bullet\]: c/)
+})

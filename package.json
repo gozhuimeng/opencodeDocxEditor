@@ -1,0 +1,49 @@
+{
+  "name": "@zephyr.m/opencode-docx-editor",
+  "version": "0.0.1",
+  "description": "OpenCode V2 plugin for creating, reading, editing and rendering Word documents (.docx; legacy .doc read-only)",
+  "type": "module",
+  "license": "MIT",
+  "author": "Zephyr.M.",
+  "keywords": [
+    "opencode",
+    "opencode-plugin",
+    "docx",
+    "doc",
+    "word",
+    "ooxml"
+  ],
+  "main": "./dist/index.js",
+  "exports": {
+    ".": "./dist/index.js"
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "CHANGELOG.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=20",
+    "opencode": ">=2.0.20 <3.0.0"
+  },
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "test": "node --test test/",
+    "prepack": "npm run build"
+  },
+  "dependencies": {
+    "@napi-rs/canvas": "^1.2.1",
+    "@opencode/plugin": "^2.6.7",
+    "@xmldom/xmldom": "^0.9.12",
+    "jszip": "^3.10.1",
+    "pagedjs": "^0.5.0",
+    "pdfjs-dist": "^6.5.438",
+    "playwright-core": "^1.66.1",
+    "word-extractor": "^1.0.4"
+  },
+  "devDependencies": {
+    "esbuild": "^0.28.2",
+    "mammoth": "^1.13.1"
+  }
+}

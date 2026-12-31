@@ -1,0 +1,971 @@
+import { ORDER, REL } from "../constants.js"
+import { DocxError } from "../errors.js"
+import { createDefaultSectPr, BLOCK_TAGS } from "./document.js"
+import { parseInline, parseMarkdown } from "./markdown.js"
+import {
+  applyPageSetupToSectPr,
+  cmToTwips,
+  getContentHeightTwips,
+  getContentWidthTwips,
+  parseLengthToCm,
+  parseLengthToTwips,
+} from "./page.js"
+import { allocateListNum } from "./ooxml/numbering.js"
+import { setUpdateFields } from "./ooxml/parts.js"
+import {
+  applyParagraphProps,
+  applyRunFormat,
+  makeCellParagraph,
+  makeFieldRuns,
+  makeHyperlink,
+  makeImageRun,
+  makePageBreakRun,
+  makeParagraph,
+  makeRun,
+  makeSectionBreakParagraph,
+  makeTable,
+  parseXmlFragment,
+} from "./ooxml/builder.js"
+import { makeTocParagraph, loadImage, renderBlocks, tokensToNodes } from "./ooxml/convert.js"
+import { latexToOmmlXml } from "./ooxml/formula.js"
+import {
+  ensureCommentsPart,
+  ensureFootnotesPart,
+  setHeaderFooter,
+  setWatermark,
+} from "./ooxml/extras.js"
+import {
+  collectTextRuns,
+  findMatchRanges,
+  formatRangeInParagraph,
+  isolateRange,
+  replaceRangeInParagraph,
+} from "./textmap.js"
+import {
+  attr,
+  childElements,
+  el,
+  ensureChild,
+  firstChild,
+  firstDescendant,
+  insertOrdered,
+} from "./xml.js"
+
+const RUN_FORMAT_KEYS = ["bold", "italic", "underline", "strike", "color", "size", "font", "highlight", "superscript", "subscript", "clear"]
+
+function pickRunFormat(input) {
+  const out = {}
+  if (!input || typeof input !== "object") return out
+  for (const key of RUN_FORMAT_KEYS) {
+    if (input[key] !== undefined) out[key] = input[key]
+  }
+  if (input.underlineStyle !== undefined) out.underline = input.underlineStyle
+  return out
+}
+
+function runFormatFromRun(run) {
+  const fmt = pickRunFormat(run)
+  if (run.code) {
+    fmt.font = "Consolas"
+    fmt.size = 10
+    fmt.shading = "F2F2F2"
+    fmt.color = "1F3864"
+  }
+  if (run.style) fmt.style = run.style
+  return fmt
+}
+
+function ensurePPr(p) {
+  const doc = p.ownerDocument
+  let pPr = firstChild(p, "w:pPr")
+  if (!pPr) {
+    pPr = doc.createElement("w:pPr")
+    p.insertBefore(pPr, p.firstChild)
+  }
+  return pPr
+}
+
+function resolveParagraph(model, index) {
+  const block = model.blockAt(index)
+  if (block.tagName !== "w:p") {
+    const kind = block.tagName === "w:tbl" ? "a table" : "not a paragraph"
+    throw new DocxError(`Block ${index} is ${kind}; this operation requires a paragraph block.`, {
+      code: "EINDEX",
+      hint: "Use docx_read to find paragraph block numbers (labels starting with P, H1..H6, List, Title, Quote).",
+    })
+  }
+  return block
+}
+
+function bodyParagraphs(model) {
+  return Array.from(model.doc.documentElement.getElementsByTagName("w:p"))
+}
+
+function blockContext(model, baseDir) {
+  return {
+    pkg: model.pkg,
+    doc: model.doc,
+    partPath: "word/document.xml",
+    baseDir,
+    maxWidthTwips: getContentWidthTwips(model.bodySectPr() ?? createDefaultSectPr(model.doc)),
+  }
+}
+
+function buildContext(model, baseDir) {
+  // Does not create a sectPr as a side effect.
+  const sectPr = model.bodySectPr()
+  return {
+    pkg: model.pkg,
+    doc: model.doc,
+    partPath: "word/document.xml",
+    baseDir,
+    maxWidthTwips: getContentWidthTwips(sectPr ?? ({ tagName: "w:sectPr" })),
+  }
+}
+
+async function structuredRunsToNodes(runs, ctx, baseFmt = {}) {
+  const doc = ctx.doc
+  const nodes = []
+  for (const raw of runs ?? []) {
+    if (raw === null || raw === undefined) continue
+    if (typeof raw === "string") {
+      nodes.push(makeRun(doc, raw, baseFmt))
+      continue
+    }
+    if (typeof raw !== "object") continue
+    if (raw.type === "break") {
+      nodes.push(makeRun(doc, "\n", baseFmt))
+      continue
+    }
+    if (raw.type === "field") {
+      nodes.push(...makeFieldRuns(doc, String(raw.instr ?? "PAGE"), String(raw.placeholder ?? "1"), { ...baseFmt, ...runFormatFromRun(raw) }))
+      continue
+    }
+    const fmt = { ...baseFmt, ...runFormatFromRun(raw) }
+    const text = String(raw.text ?? raw.t ?? "")
+    const run = makeRun(doc, text, fmt)
+    if (raw.href !== undefined || raw.anchor !== undefined) {
+      const rPr = firstChild(run, "w:rPr") ?? insertOrdered(run, doc.createElement("w:rPr"), [])
+      if (!firstChild(rPr, "w:rStyle") && !raw.style) {
+        applyRunFormat(doc, rPr, { style: "Hyperlink" })
+      }
+      nodes.push(makeHyperlink(doc, ctx.pkg, ctx.partPath, { href: raw.href, anchor: raw.anchor }, [run]))
+    } else {
+      nodes.push(run)
+    }
+  }
+  return nodes
+}
+
+function paragraphPropOptions(op) {
+  const props = {}
+  if (op.style !== undefined) props.style = op.style
+  if (op.align !== undefined) props.align = op.align
+  if (op.spacing !== undefined) props.spacing = op.spacing
+  if (op.indent !== undefined) props.indent = op.indent
+  if (op.pageBreakBefore !== undefined) props.pageBreakBefore = Boolean(op.pageBreakBefore)
+  if (op.keepNext !== undefined) props.keepNext = Boolean(op.keepNext)
+  if (op.keepLines !== undefined) props.keepLines = Boolean(op.keepLines)
+  if (op.borderBottom !== undefined) props.borderBottom = op.borderBottom
+  if (op.shading !== undefined) props.shading = op.shading
+  return props
+}
+
+function applyParagraphPropRemovals(doc, pPr, op) {
+  if (op.borderBottom === null || op.borderBottom === false) {
+    const pBdr = firstChild(pPr, "w:pBdr")
+    const bottom = pBdr ? firstChild(pBdr, "w:bottom") : null
+    if (bottom) pBdr.removeChild(bottom)
+    if (pBdr && childElements(pBdr).length === 0) pPr.removeChild(pBdr)
+  }
+  if (op.shading === null || op.shading === false) {
+    const shd = firstChild(pPr, "w:shd")
+    if (shd) pPr.removeChild(shd)
+  }
+}
+
+async function inlineContentToRuns(op, ctx, baseFmt) {
+  const doc = ctx.doc
+  if (Array.isArray(op.runs)) {
+    return structuredRunsToNodes(op.runs, ctx, baseFmt)
+  }
+  if (typeof op.markdown === "string") {
+    if (op.markdown.trim() === "") return []
+    const tokens = parseInline(op.markdown.replace(/\r\n?/g, "\n"))
+    return tokensToNodes(tokens, { ...ctx, extraMarks: baseFmt })
+  }
+  if (typeof op.text === "string") {
+    if (op.text === "") return []
+    return [makeRun(doc, op.text, baseFmt)]
+  }
+  return null
+}
+
+function insertElements(model, elements, index) {
+  const firstIndex = model.insertElements(elements, index)
+  return { firstIndex, inserted: elements.length }
+}
+
+function setSectPrType(doc, sectPr, type) {
+  const allowed = new Set(["nextPage", "continuous", "evenPage", "oddPage", "nextColumn"])
+  if (!allowed.has(type)) {
+    throw new DocxError(`Invalid section break type "${type}". Use nextPage, continuous, evenPage, oddPage or nextColumn.`, {
+      code: "EARGS",
+    })
+  }
+  const existing = firstChild(sectPr, "w:type")
+  if (existing) existing.setAttribute("w:val", type)
+  else insertOrdered(sectPr, el(doc, "w:type", { "w:val": type }), ORDER.sectPr)
+}
+
+function cellParagraphsFromMarkdown(tokens, ctx, extraMarks, align) {
+  return tokensToNodes(tokens, { ...ctx, extraMarks }).then((runs) => [makeCellParagraph(ctx.doc, runs, { align })])
+}
+
+function tableRows(tbl) {
+  return childElements(tbl).filter((c) => c.tagName === "w:tr")
+}
+
+function rowCells(tr) {
+  return childElements(tr).filter((c) => c.tagName === "w:tc")
+}
+
+function tableColWidths(tbl) {
+  const grid = firstChild(tbl, "w:tblGrid")
+  if (grid) {
+    const widths = childElements(grid)
+      .filter((c) => c.tagName === "w:gridCol")
+      .map((c) => Number(attr(c, "w:w") ?? 0))
+      .filter((n) => n > 0)
+    if (widths.length) return widths
+  }
+  const firstRow = tableRows(tbl)[0]
+  if (!firstRow) return []
+  return rowCells(firstRow).map((tc) => {
+    const tcPr = firstChild(tc, "w:tcPr")
+    const tcW = tcPr ? firstChild(tcPr, "w:tcW") : null
+    return Number(tcW ? attr(tcW, "w:w") : 0) || 2000
+  })
+}
+
+async function buildTableRow(doc, values, { colWidths, header, aligns }, ctx) {
+  const tr = doc.createElement("w:tr")
+  insertOrdered(tr, doc.createElement("w:trPr"), [])
+  for (let colIndex = 0; colIndex < values.length; colIndex += 1) {
+    const raw = values[colIndex]
+    const tc = doc.createElement("w:tc")
+    const tcPr = insertOrdered(tc, doc.createElement("w:tcPr"), [])
+    const tcW = ensureChild(tcPr, "w:tcW", ORDER.tcPr)
+    tcW.setAttribute("w:w", String(colWidths[colIndex] ?? colWidths[colWidths.length - 1] ?? 2000))
+    tcW.setAttribute("w:type", "dxa")
+    if (header) {
+      const shd = ensureChild(tcPr, "w:shd", ORDER.tcPr)
+      shd.setAttribute("w:val", "clear")
+      shd.setAttribute("w:color", "auto")
+      shd.setAttribute("w:fill", "E8EDF5")
+    }
+    ensureChild(tcPr, "w:vAlign", ORDER.tcPr).setAttribute("w:val", "center")
+    const content =
+      raw && typeof raw === "object" ? (raw.markdown ?? raw.text ?? "") : String(raw ?? "")
+    const tokens = parseInline(String(content).replace(/\r\n?/g, "\n"))
+    const runs = await tokensToNodes(tokens, { ...ctx, extraMarks: header ? { bold: true } : {} })
+    const align = (raw && typeof raw === "object" && raw.align) || aligns?.[colIndex] || "left"
+    tc.appendChild(makeCellParagraph(doc, runs, { align, header }))
+    tr.appendChild(tc)
+  }
+  return tr
+}
+
+// -----------------------------------------------------------------------------
+// Individual operations
+// -----------------------------------------------------------------------------
+
+async function opInsertMarkdown(model, op, env) {
+  const markdown = String(op.markdown ?? "")
+  if (!markdown.trim()) throw new DocxError("insert_markdown requires non-empty markdown.", { code: "EARGS" })
+  const ctx = blockContext(model, env.baseDir)
+  const blocks = parseMarkdown(markdown)
+  const elements = await renderBlocks(blocks, ctx)
+  if (op.style) {
+    for (const node of elements) {
+      if (node.tagName !== "w:p") continue
+      const pPr = ensurePPr(node)
+      const pStyle = firstChild(pPr, "w:pStyle")
+      if (!pStyle) ensureChild(pPr, "w:pStyle", ORDER.pPr).setAttribute("w:val", String(op.style))
+    }
+  }
+  const info = insertElements(model, elements, op.index)
+  return { ...info, firstIndex: info.firstIndex }
+}
+
+async function opInsertHeading(model, op, env) {
+  const level = Number(op.level)
+  if (!Number.isInteger(level) || level < 1 || level > 6) {
+    throw new DocxError(`insert_heading requires level 1..6 (got ${JSON.stringify(op.level)}).`, { code: "EARGS" })
+  }
+  const ctx = blockContext(model, env.baseDir)
+  const tokens = parseInline(String(op.text ?? ""))
+  const elements = await renderBlocks([{ type: "heading", level, tokens }], ctx)
+  return insertElements(model, elements, op.index)
+}
+
+async function opInsertParagraph(model, op, env) {
+  const doc = model.doc
+  const ctx = blockContext(model, env.baseDir)
+  const baseFmt = pickRunFormat(op)
+  let runs = await inlineContentToRuns(op, ctx, baseFmt)
+  if (runs === null) runs = []
+  const props = { style: op.style, align: op.align, spacing: op.spacing, indent: op.indent }
+  if (op.bullet === true) {
+    if (!props.style) props.style = "ListParagraph"
+    props.numPr = { numId: allocateListNum(model.pkg, { ordered: false }), level: Number(op.level ?? 0) }
+  } else if (op.numbered === true) {
+    if (!props.style) props.style = "ListParagraph"
+    props.numPr = { numId: allocateListNum(model.pkg, { ordered: true, start: Number(op.start ?? 1) }), level: Number(op.level ?? 0) }
+  }
+  const p = makeParagraph(doc, props, runs)
+  return insertElements(model, [p], op.index)
+}
+
+async function opUpdateParagraph(model, op, env) {
+  const p = resolveParagraph(model, op.index)
+  const doc = model.doc
+  const ctx = blockContext(model, env.baseDir)
+  const baseFmt = pickRunFormat(op)
+  const hasContent = op.text !== undefined || op.markdown !== undefined || Array.isArray(op.runs)
+  if (hasContent) {
+    const runs = (await inlineContentToRuns(op, ctx, baseFmt)) ?? []
+    for (const c of childElements(p)) {
+      if (c.tagName !== "w:pPr") p.removeChild(c)
+    }
+    for (const r of runs) p.appendChild(r)
+  }
+  const props = paragraphPropOptions(op)
+  if (Object.keys(props).length > 0 || op.borderBottom === null || op.shading === null) {
+    const pPr = ensurePPr(p)
+    const { borderBottom, ...rest } = props
+    applyParagraphProps(doc, pPr, rest)
+    if (borderBottom) applyParagraphProps(doc, pPr, { borderBottom })
+    applyParagraphPropRemovals(doc, pPr, op)
+  }
+  return { index: op.index }
+}
+
+async function opDeleteBlock(model, op) {
+  const count = op.count === undefined ? 1 : Math.max(1, Math.floor(Number(op.count)))
+  const removed = model.removeBlocks(op.index, count)
+  return { removed, firstIndex: op.index }
+}
+
+async function opReplaceText(model, op, env) {
+  if (op.find === undefined && op.regex === undefined) {
+    throw new DocxError("replace_text requires 'find' (plain text) or 'regex'.", { code: "EARGS" })
+  }
+  if (op.replace === undefined || op.replace === null) {
+    throw new DocxError("replace_text requires 'replace' (use an empty string to delete the match).", { code: "EARGS" })
+  }
+  const targets = op.index !== undefined && op.index !== null ? [resolveParagraph(model, op.index)] : bodyParagraphs(model)
+  let replaced = 0
+  let tracked = 0
+  for (const p of targets) {
+    const { text } = collectTextRuns(p)
+    if (!text) continue
+    let ranges = findMatchRanges(text, {
+      find: op.find,
+      regex: op.regex,
+      matchCase: op.matchCase !== false,
+      all: op.all !== false,
+    })
+    if (op.occurrence !== undefined && op.occurrence !== null) {
+      const idx = Math.max(1, Math.floor(Number(op.occurrence)))
+      ranges = ranges.slice(idx - 1, idx)
+    }
+    if (!ranges.length) continue
+    for (const range of [...ranges].reverse()) {
+      const replacement = expandReplacement(op, range)
+      const res = replaceRangeInParagraph(p, range.start, range.end, replacement, {
+        trackChanges: op.trackChanges === true,
+        author: op.author,
+        date: op.date,
+        nextId: env.nextRevId,
+      })
+      replaced += res.changed
+      if (res.tracked) tracked += 1
+    }
+  }
+  return { replaced, tracked, message: replaced === 0 ? "No match found; nothing changed." : undefined }
+}
+
+function expandReplacement(op, range) {
+  const template = String(op.replace ?? "")
+  if (op.regex === undefined) return template
+  return template.replace(/\$(\$|\d{1,2})/g, (m, g) => {
+    if (g === "$") return "$"
+    const value = range.groups?.[Number(g)]
+    return value === undefined ? "" : value
+  })
+}
+
+async function opFormatText(model, op, env) {
+  const formatting = pickRunFormat(op.formatting ?? {})
+  if (Object.keys(formatting).length === 0) {
+    throw new DocxError("format_text requires a non-empty 'formatting' object (e.g. {bold:true,color:\"FF0000\"}).", {
+      code: "EARGS",
+    })
+  }
+  const targets = op.index !== undefined && op.index !== null ? [resolveParagraph(model, op.index)] : bodyParagraphs(model)
+  const hasQuery = op.find !== undefined || op.regex !== undefined
+  let touched = 0
+  for (const p of targets) {
+    if (!hasQuery) {
+      touched += formatRangeInParagraph(p, 0, 0, formatting, { whole: true })
+      continue
+    }
+    const { text } = collectTextRuns(p)
+    if (!text) continue
+    let ranges = findMatchRanges(text, {
+      find: op.find,
+      regex: op.regex,
+      matchCase: op.matchCase !== false,
+      all: op.all !== false,
+    })
+    if (op.occurrence !== undefined && op.occurrence !== null) {
+      const idx = Math.max(1, Math.floor(Number(op.occurrence)))
+      ranges = ranges.slice(idx - 1, idx)
+    }
+    for (const range of [...ranges].reverse()) {
+      touched += formatRangeInParagraph(p, range.start, range.end, formatting)
+    }
+  }
+  return { paragraphsTouched: touched, message: touched === 0 ? "No matching text found; nothing changed." : undefined }
+}
+
+async function opSetParagraphStyle(model, op, env) {
+  const p = resolveParagraph(model, op.index)
+  const pPr = ensurePPr(p)
+  const props = paragraphPropOptions(op)
+  const { borderBottom, ...rest } = props
+  applyParagraphProps(model.doc, pPr, rest)
+  if (borderBottom) applyParagraphProps(model.doc, pPr, { borderBottom })
+  applyParagraphPropRemovals(model.doc, pPr, op)
+  return { index: op.index }
+}
+
+async function opInsertTable(model, op, env) {
+  const rows = op.rows
+  if (!Array.isArray(rows) || rows.length === 0 || !rows.every((r) => Array.isArray(r))) {
+    throw new DocxError("insert_table requires 'rows' as a 2D array of cell strings (rows[0] is the header when header is true).", {
+      code: "EARGS",
+    })
+  }
+  const colCount = Math.max(1, ...rows.map((r) => r.length))
+  const ctx = blockContext(model, env.baseDir)
+  const totalWidth = ctx.maxWidthTwips
+  let colWidthsTwips
+  if (Array.isArray(op.columnWidths) && op.columnWidths.length === colCount) {
+    colWidthsTwips = op.columnWidths.map((w) => parseLengthToTwips(w, "cm"))
+  } else {
+    colWidthsTwips = Array.from({ length: colCount }, () => Math.floor(totalWidth / colCount))
+  }
+  const header = op.header !== false
+  const colAligns = Array.isArray(op.alignments) ? op.alignments : null
+  const tableRowsData = []
+  for (let r = 0; r < rows.length; r += 1) {
+    const isHeader = header && r === 0
+    const cells = []
+    for (let c = 0; c < colCount; c += 1) {
+      const raw = rows[r][c]
+      let content = ""
+      let align = colAligns?.[c] ?? op.align ?? "left"
+      if (typeof raw === "string") content = raw
+      else if (raw && typeof raw === "object") {
+        content = raw.markdown ?? raw.text ?? ""
+        if (raw.align) align = raw.align
+      }
+      const tokens = parseInline(String(content).replace(/\r\n?/g, "\n"))
+      const runs = await tokensToNodes(tokens, { ...ctx, extraMarks: isHeader ? { bold: true } : {} })
+      cells.push({ paragraphs: [makeCellParagraph(ctx.doc, runs, { align, header: isHeader })] })
+    }
+    tableRowsData.push(cells)
+  }
+  const tbl = makeTable(ctx.doc, {
+    rows: tableRowsData,
+    header,
+    style: op.style || "TableGrid",
+    colWidthsTwips,
+    totalWidthTwips: totalWidth,
+    align: op.align === "center" || op.align === "right" ? op.align : undefined,
+    headerShading: op.headerShading !== false,
+  })
+  return insertElements(model, [tbl], op.index)
+}
+
+async function opUpdateTableCell(model, op, env) {
+  const tbl = model.blockAt(op.index)
+  if (tbl.tagName !== "w:tbl") throw new DocxError(`Block ${op.index} is not a table.`, { code: "EINDEX" })
+  const rows = tableRows(tbl)
+  const row = Number(op.row)
+  const col = Number(op.col)
+  if (!Number.isInteger(row) || row < 1 || row > rows.length) {
+    throw new DocxError(`Row ${op.row} is out of range (table has ${rows.length} rows, 1-based).`, { code: "EINDEX" })
+  }
+  const cells = rowCells(rows[row - 1])
+  if (!Number.isInteger(col) || col < 1 || col > cells.length) {
+    throw new DocxError(`Column ${op.col} is out of range (row ${row} has ${cells.length} cells, 1-based).`, { code: "EINDEX" })
+  }
+  const tc = cells[col - 1]
+  const ctx = blockContext(model, env.baseDir)
+  const content = op.markdown ?? op.text ?? ""
+  const tokens = parseInline(String(content).replace(/\r\n?/g, "\n"))
+  const runs = await tokensToNodes(tokens, ctx)
+  for (const c of childElements(tc)) if (c.tagName !== "w:tcPr") tc.removeChild(c)
+  tc.appendChild(makeCellParagraph(ctx.doc, runs, {}))
+  return { index: op.index, row, col }
+}
+
+async function opAddTableRow(model, op, env) {
+  const tbl = model.blockAt(op.index)
+  if (tbl.tagName !== "w:tbl") throw new DocxError(`Block ${op.index} is not a table.`, { code: "EINDEX" })
+  if (!Array.isArray(op.values)) throw new DocxError("add_table_row requires 'values' (array of cell strings).", { code: "EARGS" })
+  const ctx = blockContext(model, env.baseDir)
+  const rows = tableRows(tbl)
+  const colWidths = tableColWidths(tbl)
+  const aligns = Array.isArray(op.alignments) ? op.alignments : null
+  const tr = await buildTableRow(ctx.doc, op.values, { colWidths, header: false, aligns }, ctx)
+  if (op.position !== undefined && op.position !== null) {
+    const pos = Number(op.position)
+    if (!Number.isInteger(pos) || pos < 1 || pos > rows.length) {
+      throw new DocxError(`Row position ${op.position} is out of range (table has ${rows.length} rows).`, { code: "EINDEX" })
+    }
+    tbl.insertBefore(tr, rows[pos - 1])
+    return { index: op.index, addedAtRow: pos }
+  }
+  tbl.appendChild(tr)
+  return { index: op.index, addedAtRow: rows.length + 1 }
+}
+
+async function opDeleteTableRow(model, op) {
+  const tbl = model.blockAt(op.index)
+  if (tbl.tagName !== "w:tbl") throw new DocxError(`Block ${op.index} is not a table.`, { code: "EINDEX" })
+  const rows = tableRows(tbl)
+  const row = Number(op.row)
+  if (!Number.isInteger(row) || row < 1 || row > rows.length) {
+    throw new DocxError(`Row ${op.row} is out of range (table has ${rows.length} rows, 1-based).`, { code: "EINDEX" })
+  }
+  if (rows.length === 1) {
+    model.removeBlocks(op.index, 1)
+    return { index: op.index, removedTable: true, message: "Removed the whole table because its last row was deleted." }
+  }
+  tbl.removeChild(rows[row - 1])
+  return { index: op.index, removedRow: row }
+}
+
+async function opMergeTableCells(model, op) {
+  const doc = model.doc
+  const tbl = model.blockAt(op.index)
+  if (tbl.tagName !== "w:tbl") throw new DocxError(`Block ${op.index} is not a table.`, { code: "EINDEX" })
+  const rows = tableRows(tbl)
+  const rowSpan = op.rowSpan === undefined ? 1 : Math.floor(Number(op.rowSpan))
+  const colSpan = op.colSpan === undefined ? 1 : Math.floor(Number(op.colSpan))
+  const r0 = Number(op.row) - 1
+  const c0 = Number(op.col) - 1
+  if (!Number.isInteger(r0) || r0 < 0 || r0 >= rows.length) throw new DocxError(`Row ${op.row} is out of range.`, { code: "EINDEX" })
+  if (!Number.isInteger(c0) || c0 < 0) throw new DocxError(`Column ${op.col} is invalid.`, { code: "EINDEX" })
+  if (rowSpan < 1 || colSpan < 1 || r0 + rowSpan > rows.length) {
+    throw new DocxError(`Merge range row=${op.row}, rowSpan=${rowSpan} exceeds the table.`, { code: "EINDEX" })
+  }
+  const topCells = rowCells(rows[r0])
+  if (c0 + colSpan > topCells.length) throw new DocxError(`Merge range col=${op.col}, colSpan=${colSpan} exceeds the row width.`, { code: "EINDEX" })
+  if (rowSpan === 1 && colSpan === 1) return { index: op.index, message: "Nothing to merge." }
+
+  const topLeft = topCells[c0]
+  const topLeftTcPr = firstChild(topLeft, "w:tcPr") ?? insertOrdered(topLeft, doc.createElement("w:tcPr"), [])
+  const absorbParagraphs = (tc) => {
+    const paras = childElements(tc).filter((c) => c.tagName === "w:p")
+    for (const p of paras) {
+      const hasContent = childElements(p).some((c) => c.tagName !== "w:pPr")
+      if (hasContent) topLeft.appendChild(p)
+    }
+  }
+
+  // Remove horizontally merged cells (top row) and merge their content into top-left.
+  for (let c = c0 + 1; c < c0 + colSpan; c += 1) {
+    absorbParagraphs(topCells[c])
+    topCells[c].parentNode.removeChild(topCells[c])
+  }
+  if (colSpan > 1) {
+    ensureChild(topLeftTcPr, "w:gridSpan", ORDER.tcPr).setAttribute("w:val", String(colSpan))
+  }
+  if (rowSpan > 1) {
+    const vMerge = ensureChild(topLeftTcPr, "w:vMerge", ORDER.tcPr)
+    vMerge.setAttribute("w:val", "restart")
+    for (let r = r0 + 1; r < r0 + rowSpan; r += 1) {
+      const cells = rowCells(rows[r])
+      if (c0 + colSpan > cells.length) {
+        throw new DocxError(`Merge range col=${op.col}, colSpan=${colSpan} exceeds row ${r + 1} width.`, { code: "EINDEX" })
+      }
+      const cell = cells[c0]
+      const tcPr = firstChild(cell, "w:tcPr") ?? insertOrdered(cell, doc.createElement("w:tcPr"), [])
+      absorbParagraphs(cell)
+      for (const c of childElements(cell)) if (c.tagName !== "w:tcPr") cell.removeChild(c)
+      cell.appendChild(doc.createElement("w:p"))
+      const gs = ensureChild(tcPr, "w:gridSpan", ORDER.tcPr)
+      gs.setAttribute("w:val", String(colSpan))
+      const vm = ensureChild(tcPr, "w:vMerge", ORDER.tcPr)
+      vm.removeAttribute("w:val")
+      for (let c = c0 + 1; c < c0 + colSpan; c += 1) {
+        absorbParagraphs(cells[c])
+        cells[c].parentNode.removeChild(cells[c])
+      }
+    }
+  }
+  // Ensure top-left cell ends with at least one paragraph.
+  if (!firstChild(topLeft, "w:p")) topLeft.appendChild(doc.createElement("w:p"))
+  return { index: op.index, merged: { row: op.row, col: op.col, rowSpan, colSpan } }
+}
+
+async function opInsertImage(model, op, env) {
+  const ctx = blockContext(model, env.baseDir)
+  const loaded = await loadImage(op.image ?? op.path, env.baseDir)
+  const widthCm = op.width !== undefined ? parseLengthToCm(op.width, "cm") : undefined
+  const heightCm = op.height !== undefined ? parseLengthToCm(op.height, "cm") : undefined
+  const run = makeImageRun(model.pkg, model.doc, "word/document.xml", {
+    buffer: loaded.buffer,
+    ext: loaded.ext,
+    widthCm,
+    heightCm,
+    alt: op.alt || loaded.name,
+    name: loaded.name,
+    maxWidthTwips: ctx.maxWidthTwips,
+  })
+  const p = makeParagraph(model.doc, { align: op.align || "center", spacing: { before: 4, after: 4 } }, [run])
+  return insertElements(model, [p], op.index)
+}
+
+async function opInsertPageBreak(model, op) {
+  const p = makeParagraph(model.doc, {}, [makePageBreakRun(model.doc)])
+  return insertElements(model, [p], op.index)
+}
+
+async function opInsertSection(model, op, env) {
+  const doc = model.doc
+  if (op.index === undefined || op.index === null || op.index === "end") {
+    throw new DocxError("insert_section requires 'index' (the block where the new section starts).", { code: "EARGS" })
+  }
+  model.blockAt(op.index)
+  const originalSectPr = model.ensureBodySectPr()
+  const newSectPr = originalSectPr.cloneNode(true)
+  const prevSectPr = originalSectPr.cloneNode(true)
+  // Remove type on previous section copy? It keeps how it starts; fine.
+  setSectPrType(doc, newSectPr, op.type || "nextPage")
+  if (op.page) applyPageSetupToSectPr(doc, newSectPr, op.page)
+  const breakParagraph = makeSectionBreakParagraph(doc, prevSectPr)
+  model.insertElements([breakParagraph], op.index)
+  model.body.replaceChild(newSectPr, originalSectPr)
+  const sections = model.sections()
+  return { sections: sections.length, newSection: sections.length, breakParagraphIndex: op.index }
+}
+
+async function opSetPageSetup(model, op) {
+  const sections = model.resolveSections(op.section, { defaultAll: true })
+  const page = {}
+  if (op.size !== undefined) page.size = op.size
+  if (op.orientation !== undefined) page.orientation = op.orientation
+  if (op.margins !== undefined) page.margins = op.margins
+  if (Object.keys(page).length === 0) throw new DocxError("set_page_setup requires size, orientation or margins.", { code: "EARGS" })
+  for (const sec of sections) applyPageSetupToSectPr(model.doc, sec.sectPr, page)
+  return { sectionsUpdated: sections.map((s) => s.index) }
+}
+
+async function opSetHeaderFooter(model, op, env, kind) {
+  const res = await setHeaderFooter(model, {
+    kind,
+    content: op.content ?? "",
+    type: op.type,
+    section: op.section,
+    baseDir: env.baseDir,
+  })
+  return { kind, part: res.part, cleared: res.cleared }
+}
+
+async function opInsertToc(model, op, env) {
+  setUpdateFields(model.pkg, true)
+  const p = makeTocParagraph(model.doc, {
+    minLevel: op.minLevel,
+    maxLevel: op.maxLevel,
+    hyperlinks: op.hyperlinks,
+    placeholder: op.placeholder,
+  })
+  return insertElements(model, [p], op.index)
+}
+
+async function opAddBookmark(model, op, env) {
+  const p = resolveParagraph(model, op.index)
+  const doc = model.doc
+  const name = String(op.name ?? "").trim()
+  if (!/^[A-Za-z_\u4e00-\u9fff][A-Za-z0-9_\u4e00-\u9fff-]{0,39}$/.test(name)) {
+    throw new DocxError(
+      `Invalid bookmark name "${name}". Use 1-40 characters: letters, digits, underscore, hyphen, CJK; must not start with a digit or contain spaces.`,
+      { code: "EARGS" },
+    )
+  }
+  for (const node of Array.from(doc.documentElement.getElementsByTagName("w:bookmarkStart"))) {
+    if (attr(node, "w:name") === name) throw new DocxError(`Bookmark "${name}" already exists.`, { code: "EARGS" })
+  }
+  const id = model.nextBookmarkId()
+  const start = el(doc, "w:bookmarkStart", { "w:id": String(id), "w:name": name })
+  const end = el(doc, "w:bookmarkEnd", { "w:id": String(id) })
+  const hasQuery = op.find !== undefined || op.regex !== undefined
+  if (hasQuery) {
+    const { text } = collectTextRuns(p)
+    const ranges = findMatchRanges(text, { find: op.find, regex: op.regex, matchCase: op.matchCase !== false, all: false })
+    if (!ranges.length) throw new DocxError(`Bookmark anchor text not found in block ${op.index}.`, { code: "ENOTFOUND" })
+    const iso = isolateRange(p, ranges[0].start, ranges[0].end)
+    if (iso.ok && iso.runs.length && iso.runs.every((r) => r.parent === iso.runs[0].parent)) {
+      const parent = iso.runs[0].parent
+      parent.insertBefore(start, iso.runs[0].node)
+      parent.insertBefore(end, iso.runs[iso.runs.length - 1].node.nextSibling)
+      return { index: op.index, bookmark: name, id, anchored: "text" }
+    }
+  }
+  const pPr = firstChild(p, "w:pPr")
+  if (pPr) p.insertBefore(start, pPr.nextSibling)
+  else p.insertBefore(start, p.firstChild)
+  p.appendChild(end)
+  return { index: op.index, bookmark: name, id, anchored: hasQuery ? "paragraph (fallback)" : "paragraph" }
+}
+
+async function opAddComment(model, op, env) {
+  const p = resolveParagraph(model, op.index)
+  const doc = model.doc
+  const text = String(op.comment ?? "").trim()
+  if (!text) throw new DocxError("add_comment requires non-empty 'comment' text.", { code: "EARGS" })
+  const pkg = model.pkg
+  const { part, doc: cdoc } = ensureCommentsPart(pkg)
+  let maxId = -1
+  for (const c of Array.from(cdoc.documentElement.getElementsByTagName("w:comment"))) {
+    maxId = Math.max(maxId, Number(attr(c, "w:id") ?? -1))
+  }
+  const id = maxId + 1
+  const author = String(op.author || "opencode-docx-editor")
+  const date = op.date || new Date().toISOString().replace(/\.\d{3}Z$/, "Z")
+  const commentEl = cdoc.createElement("w:comment")
+  commentEl.setAttribute("w:id", String(id))
+  commentEl.setAttribute("w:author", author)
+  commentEl.setAttribute("w:date", date)
+  commentEl.setAttribute("w:initials", String(op.initials || author.slice(0, 2).toUpperCase()))
+  const ctx = {
+    pkg,
+    doc: cdoc,
+    partPath: part,
+    baseDir: env.baseDir,
+    maxWidthTwips: getContentWidthTwips(model.bodySectPr() ?? createDefaultSectPr(doc)),
+  }
+  const blocks = parseMarkdown(text)
+  const paras = blocks.length ? await renderBlocks(blocks, ctx) : []
+  const pNodes = paras.filter((n) => n.tagName === "w:p")
+  if (!pNodes.length) pNodes.push(cdoc.createElement("w:p"))
+  for (const cp of pNodes) {
+    const pPr = ensurePPr(cp)
+    const pStyle = firstChild(pPr, "w:pStyle")
+    if (!pStyle) ensureChild(pPr, "w:pStyle", ORDER.pPr).setAttribute("w:val", "CommentText")
+    commentEl.appendChild(cp)
+  }
+  cdoc.documentElement.appendChild(commentEl)
+
+  const rangeStart = el(doc, "w:commentRangeStart", { "w:id": String(id) })
+  const rangeEnd = el(doc, "w:commentRangeEnd", { "w:id": String(id) })
+  const refRun = doc.createElement("w:r")
+  const refPr = insertOrdered(refRun, doc.createElement("w:rPr"), [])
+  ensureChild(refPr, "w:rStyle", ORDER.rPr).setAttribute("w:val", "CommentReference")
+  refRun.appendChild(el(doc, "w:commentReference", { "w:id": String(id) }))
+  const hasQuery = op.find !== undefined || op.regex !== undefined
+  let anchored = "paragraph"
+  if (hasQuery) {
+    const { text: ptext } = collectTextRuns(p)
+    const ranges = findMatchRanges(ptext, { find: op.find, regex: op.regex, matchCase: op.matchCase !== false, all: false })
+    if (!ranges.length) throw new DocxError(`Comment anchor text not found in block ${op.index}.`, { code: "ENOTFOUND" })
+    const iso = isolateRange(p, ranges[0].start, ranges[0].end)
+    if (iso.ok && iso.runs.length && iso.runs.every((r) => r.parent === iso.runs[0].parent)) {
+      const parent = iso.runs[0].parent
+      parent.insertBefore(rangeStart, iso.runs[0].node)
+      const after = iso.runs[iso.runs.length - 1].node.nextSibling
+      parent.insertBefore(rangeEnd, after)
+      parent.insertBefore(refRun, rangeEnd.nextSibling)
+      anchored = "text"
+    }
+  }
+  if (anchored === "paragraph") {
+    const pPr = firstChild(p, "w:pPr")
+    if (pPr) p.insertBefore(rangeStart, pPr.nextSibling)
+    else p.insertBefore(rangeStart, p.firstChild)
+    p.appendChild(rangeEnd)
+    p.appendChild(refRun)
+  }
+  return { index: op.index, commentId: id, anchored }
+}
+
+async function opAddFootnote(model, op, env) {
+  const p = resolveParagraph(model, op.index)
+  const doc = model.doc
+  const text = String(op.footnote ?? op.text ?? "").trim()
+  if (!text) throw new DocxError("add_footnote requires non-empty 'footnote' text.", { code: "EARGS" })
+  const pkg = model.pkg
+  const { part, doc: fdoc } = ensureFootnotesPart(pkg)
+  let maxId = 0
+  for (const f of Array.from(fdoc.documentElement.getElementsByTagName("w:footnote"))) {
+    maxId = Math.max(maxId, Number(attr(f, "w:id") ?? 0))
+  }
+  const id = maxId + 1
+  const footnoteEl = fdoc.createElement("w:footnote")
+  footnoteEl.setAttribute("w:id", String(id))
+  const ctx = {
+    pkg,
+    doc: fdoc,
+    partPath: part,
+    baseDir: env.baseDir,
+    maxWidthTwips: getContentWidthTwips(model.bodySectPr() ?? createDefaultSectPr(doc)),
+  }
+  const blocks = parseMarkdown(text)
+  const rendered = blocks.length ? await renderBlocks(blocks, ctx) : []
+  const paras = rendered.filter((n) => n.tagName === "w:p")
+  // Prepend the footnote reference mark run.
+  const startP = paras[0] ?? fdoc.createElement("w:p")
+  const markRun = fdoc.createElement("w:r")
+  const markPr = insertOrdered(markRun, fdoc.createElement("w:rPr"), [])
+  ensureChild(markPr, "w:rStyle", ORDER.rPr).setAttribute("w:val", "FootnoteReference")
+  markRun.appendChild(fdoc.createElement("w:footnoteRef"))
+  const startPPr = firstChild(startP, "w:pPr")
+  if (startPPr) startP.insertBefore(markRun, startPPr.nextSibling)
+  else startP.insertBefore(markRun, startP.firstChild)
+  startP.insertBefore(fdoc.createTextNode(" "), markRun.nextSibling)
+  if (!paras.length) paras.push(startP)
+  for (const fp of paras) {
+    const pPr = ensurePPr(fp)
+    const pStyle = firstChild(pPr, "w:pStyle")
+    if (!pStyle) ensureChild(pPr, "w:pStyle", ORDER.pPr).setAttribute("w:val", "FootnoteText")
+    footnoteEl.appendChild(fp)
+  }
+  fdoc.documentElement.appendChild(footnoteEl)
+
+  const refRun = doc.createElement("w:r")
+  const refPr = insertOrdered(refRun, doc.createElement("w:rPr"), [])
+  ensureChild(refPr, "w:rStyle", ORDER.rPr).setAttribute("w:val", "FootnoteReference")
+  refRun.appendChild(el(doc, "w:footnoteReference", { "w:id": String(id) }))
+  const hasQuery = op.find !== undefined || op.regex !== undefined
+  let anchored = "end of paragraph"
+  if (hasQuery) {
+    const { text: ptext } = collectTextRuns(p)
+    const ranges = findMatchRanges(ptext, { find: op.find, regex: op.regex, matchCase: op.matchCase !== false, all: false })
+    if (!ranges.length) throw new DocxError(`Footnote anchor text not found in block ${op.index}.`, { code: "ENOTFOUND" })
+    const iso = isolateRange(p, ranges[0].start, ranges[0].end)
+    if (iso.ok && iso.runs.length && iso.runs.every((r) => r.parent === iso.runs[0].parent)) {
+      const last = iso.runs[iso.runs.length - 1]
+      last.parent.insertBefore(refRun, last.node.nextSibling)
+      anchored = "after text"
+    }
+  }
+  if (anchored === "end of paragraph") p.appendChild(refRun)
+  return { index: op.index, footnoteId: id, anchored }
+}
+
+async function opInsertFormula(model, op, env) {
+  const doc = model.doc
+  const display = op.display !== false
+  let xml
+  if (op.latex !== undefined && op.latex !== null) {
+    xml = latexToOmmlXml(String(op.latex), display)
+  } else if (op.omml !== undefined && op.omml !== null) {
+    const raw = String(op.omml).trim()
+    if (raw.startsWith("<m:oMathPara")) xml = raw
+    else if (raw.startsWith("<m:oMath")) xml = display ? `<m:oMathPara><m:oMathParaPr><m:jc m:val="center"/></m:oMathParaPr>${raw}</m:oMathPara>` : raw
+    else xml = display
+      ? `<m:oMathPara><m:oMathParaPr><m:jc m:val="center"/></m:oMathParaPr><m:oMath>${raw}</m:oMath></m:oMathPara>`
+      : `<m:oMath>${raw}</m:oMath>`
+  } else {
+    throw new DocxError("insert_formula requires 'latex' (subset) or raw 'omml'.", { code: "EARGS" })
+  }
+  const p = makeParagraph(doc, {})
+  const frag = parseXmlFragment(doc, xml)
+  for (const child of Array.from(frag.childNodes)) p.appendChild(child)
+  return { ...insertElements(model, [p], op.index), format: "omml" }
+}
+
+async function opSetWatermark(model, op, env) {
+  const res = await setWatermark(model, { ...op, baseDir: env.baseDir })
+  return { watermark: res.text, part: res.part }
+}
+
+const HANDLERS = {
+  insert_markdown: opInsertMarkdown,
+  insert_heading: opInsertHeading,
+  insert_paragraph: opInsertParagraph,
+  update_paragraph: opUpdateParagraph,
+  delete_block: opDeleteBlock,
+  replace_text: opReplaceText,
+  format_text: opFormatText,
+  set_paragraph_style: opSetParagraphStyle,
+  insert_table: opInsertTable,
+  update_table_cell: opUpdateTableCell,
+  add_table_row: opAddTableRow,
+  delete_table_row: opDeleteTableRow,
+  merge_table_cells: opMergeTableCells,
+  insert_image: opInsertImage,
+  insert_page_break: opInsertPageBreak,
+  insert_section: opInsertSection,
+  set_page_setup: opSetPageSetup,
+  set_header: (model, op, env) => opSetHeaderFooter(model, op, env, "header"),
+  set_footer: (model, op, env) => opSetHeaderFooter(model, op, env, "footer"),
+  insert_toc: opInsertToc,
+  add_bookmark: opAddBookmark,
+  add_comment: opAddComment,
+  add_footnote: opAddFootnote,
+  insert_formula: opInsertFormula,
+  set_watermark: opSetWatermark,
+}
+
+export const EDIT_OP_NAMES = Object.keys(HANDLERS)
+
+/**
+ * Apply a batch of edit operations to a document model (in memory).
+ * @param {import("./document.js").DocumentModel} model
+ * @param {Array<{op: string}>} ops
+ * @param {{ baseDir?: string }} [options]
+ */
+export async function applyEditOps(model, ops, options = {}) {
+  if (!Array.isArray(ops) || ops.length === 0) {
+    throw new DocxError("ops must be a non-empty array of edit operations.", { code: "EARGS" })
+  }
+  const env = { baseDir: options.baseDir || process.cwd(), nextRevId: null }
+  let nextRev = model.nextRevisionId()
+  env.nextRevId = () => {
+    const id = nextRev
+    nextRev += 1
+    return id
+  }
+  const results = []
+  for (let i = 0; i < ops.length; i += 1) {
+    const op = ops[i]
+    if (!op || typeof op !== "object" || typeof op.op !== "string") {
+      throw new DocxError(`Operation ${i + 1}: each operation must be an object with a string "op" field.`, { code: "EARGS" })
+    }
+    const handler = HANDLERS[op.op]
+    if (!handler) {
+      throw new DocxError(`Operation ${i + 1}: unknown op "${op.op}". Supported: ${EDIT_OP_NAMES.join(", ")}.`, {
+        code: "EARGS",
+      })
+    }
+    try {
+      const result = await handler(model, op, env)
+      results.push({ op: op.op, ...result })
+    } catch (error) {
+      if (error instanceof DocxError) {
+        throw new DocxError(`Operation ${i + 1} (${op.op}) failed: ${error.message}`, { code: error.code, hint: error.hint })
+      }
+      throw new DocxError(`Operation ${i + 1} (${op.op}) failed: ${error instanceof Error ? error.message : String(error)}`)
+    }
+  }
+  return results
+}
+
+export { cmToTwips, getContentHeightTwips }

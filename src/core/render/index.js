@@ -12,6 +12,11 @@ import { renderWithHeadlessHtml } from "./headless-html.js"
 const ALL_RENDERERS = ["word-com", "libreoffice", "headless-html"]
 const PDF_RENDERERS = ["word-com", "libreoffice"]
 
+/** Strip trailing periods/whitespace so messages never end with a double period. */
+function cleanReason(reason) {
+  return String(reason || "unavailable").trim().replace(/[.\s]+$/, "")
+}
+
 function rendererUnavailableHint(name) {
   if (name === "headless-html") {
     return "Install a browser with `npx playwright install chromium --only-shell` or set the browserPath option / DOCX_BROWSER_EXECUTABLE env var."
@@ -159,9 +164,9 @@ export async function renderDocumentPages(options) {
   for (const name of order) {
     const status = await checkRenderer(name, config)
     if (!status.available) {
-      unavailable.push(`${name}: ${status.reason || "unavailable"}`)
+      unavailable.push(`${name}: ${cleanReason(status.reason)}`)
       if (requestedRenderer) {
-        throw new DocxError(`Renderer "${name}" is not available: ${status.reason || "unavailable"}.`, {
+        throw new DocxError(`Renderer "${name}" is not available: ${cleanReason(status.reason)}.`, {
           code: "ERENDERER",
           hint: rendererUnavailableHint(name),
         })
@@ -260,9 +265,9 @@ export async function exportDocumentPdf(options) {
   for (const name of order) {
     const status = await checkRenderer(name, config)
     if (!status.available) {
-      unavailable.push(`${name}: ${status.reason || "unavailable"}`)
+      unavailable.push(`${name}: ${cleanReason(status.reason)}`)
       if (requestedRenderer) {
-        throw new DocxError(`Renderer "${name}" is not available: ${status.reason || "unavailable"}.`, {
+        throw new DocxError(`Renderer "${name}" is not available: ${cleanReason(status.reason)}.`, {
           code: "ERENDERER",
           hint: rendererUnavailableHint(name),
         })

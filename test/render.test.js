@@ -13,7 +13,7 @@ import { DocumentModel } from "../src/core/document.js"
 import { applyEditOps } from "../src/core/ops.js"
 import { buildDocxHtml } from "../src/core/render/docx-html.js"
 import { interpretWordProbe } from "../src/core/render/word-com.js"
-import { exportDocumentPdf } from "../src/core/render/index.js"
+import { exportDocumentPdf, renderDocumentPages } from "../src/core/render/index.js"
 import { findSoffice } from "../src/core/render/libreoffice.js"
 
 test("parsePageSpec parses single pages, ranges, lists, all, truncation and errors", () => {
@@ -208,4 +208,34 @@ test("exportDocumentPdf creates missing output parent directories and unavailabl
   )
   // The output directory is created before conversion is attempted (so Word/LibreOffice never sees an invalid path).
   assert.ok(await exists(path.dirname(outputPath)))
+})
+
+test("forced renderer errors never end with a double period", async () => {
+  const dir = await makeTempDir()
+  const tools = createDocxTools({ baseDir: dir, config: {} })
+  const byName = new Map(tools.map((x) => [x.name, x]))
+  await byName.get("create").execute({ path: "a.docx" })
+  const missingBrowser = path.join(dir, "no-such-browser")
+  if (process.platform !== "win32" && !findSoffice({})) {
+    await assert.rejects(
+      () => exportDocumentPdf({ filePath: path.join(dir, "a.docx"), outputPath: path.join(dir, "a.pdf"), renderer: "libreoffice", config: {} }),
+      (error) => error instanceof DocxError && !/\.\.\s*$/.test(error.message) && !/not available: [^\n]*\.\./.test(error.message),
+    )
+  }
+  await assert.rejects(
+    () =>
+      renderDocumentPages({
+        filePath: path.join(dir, "a.docx"),
+        outputDir: path.join(dir, "preview"),
+        renderer: "headless-html",
+        config: { browserPath: missingBrowser },
+      }),
+    (error) => {
+      if (!(error instanceof DocxError) || error.code !== "ERENDERER") return false
+      assert.doesNotMatch(error.message, /\.\./)
+      assert.doesNotMatch(error.hint || "", /\.\./)
+      assert.match(error.message, /Configured browser executable not found/)
+      return true
+    },
+  )
 })

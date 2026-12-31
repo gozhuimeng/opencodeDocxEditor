@@ -11,8 +11,13 @@
     "docx",
     "doc",
     "word",
-    "ooxml"
+    "ooxml",
+    "word-document",
+    "docx-editor"
   ],
+  "publishConfig": {
+    "access": "public"
+  },
   "main": "./dist/index.js",
   "exports": {
     ".": "./dist/index.js"

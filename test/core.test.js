@@ -186,6 +186,11 @@ test("table operations: insert, update cell, add/delete rows, merge cells", asyn
   assert.ok(tbl.getElementsByTagName("w:vMerge").length >= 1)
   const text = await describeDocx(model, { include: [] })
   assert.match(text, /two/)
+  assert.match(text, /TABLE 3x3/)
+  // Merged cells keep the grid aligned: colspan/vMerge continuations are blank placeholders.
+  assert.match(text, /\| A<br>B<br>1<br>two \|  \| C \|/)
+  assert.match(text, /\| --- \| --- \| --- \|/)
+  assert.match(text, /\|  \|  \| 3 \|/)
   assert.match(text, /\| 7 \| 8 \| 9 \|/)
 })
 

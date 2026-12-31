@@ -3,7 +3,7 @@ import { Plugin } from "@opencode/plugin";
 
 // src/constants.js
 var PLUGIN_ID = "opencode-docx-editor";
-var PLUGIN_VERSION = "0.0.4";
+var PLUGIN_VERSION = "0.1.0";
 var NS = {
   w: "http://schemas.openxmlformats.org/wordprocessingml/2006/main",
   r: "http://schemas.openxmlformats.org/officeDocument/2006/relationships",
@@ -4759,19 +4759,42 @@ function formatRunLine(p, relById, pkg) {
   }
   return JSON.stringify(out);
 }
+function tableCellText(tc) {
+  const paras = childElements(tc).filter((c) => c.tagName === "w:p");
+  return paras.map((p) => visibleTextWithFields(p).replace(/\n/g, "<br>").replace(/\|/g, "\\|").trim()).join("<br>");
+}
+function tableCellMerge(tc) {
+  const tcPr = childElements(tc).find((c) => c.tagName === "w:tcPr");
+  const gsEl = tcPr ? childElements(tcPr).find((c) => c.tagName === "w:gridSpan") : null;
+  const gridSpan = Math.max(1, Number(gsEl ? attr(gsEl, "w:val") : 1) || 1);
+  const vmEl = tcPr ? childElements(tcPr).find((c) => c.tagName === "w:vMerge") : null;
+  const vMerge = vmEl ? attr(vmEl, "w:val") || "continue" : null;
+  return { gridSpan, vMerge };
+}
 function describeTable(tbl) {
   const rows = childElements(tbl).filter((c) => c.tagName === "w:tr");
-  const lines = [];
-  rows.forEach((tr, rowIndex) => {
+  const grid = [];
+  let colCount = 0;
+  for (const tr of rows) {
     const cells = childElements(tr).filter((c) => c.tagName === "w:tc");
-    const texts = cells.map((tc) => {
-      const paras = childElements(tc).filter((c) => c.tagName === "w:p");
-      return paras.map((p) => visibleTextWithFields(p).replace(/\n/g, "<br>").replace(/\|/g, "\\|").trim()).join("<br>");
-    });
-    lines.push(`  | ${texts.join(" | ")} |`);
-    if (rowIndex === 0) lines.push(`  | ${cells.map(() => "---").join(" | ")} |`);
-  });
-  return { rowCount: rows.length, colCount: Math.max(0, ...rows.map((r) => childElements(r).filter((c) => c.tagName === "w:tc").length)), lines };
+    const row = [];
+    for (const tc of cells) {
+      const { gridSpan, vMerge } = tableCellMerge(tc);
+      const text = vMerge === "continue" ? "" : tableCellText(tc);
+      row.push(text);
+      for (let i = 1; i < gridSpan; i += 1) row.push("");
+    }
+    colCount = Math.max(colCount, row.length);
+    grid.push(row);
+  }
+  const lines = [];
+  for (const [rowIndex, row] of grid.entries()) {
+    const padded = [...row];
+    while (padded.length < colCount) padded.push("");
+    lines.push(`  | ${padded.join(" | ")} |`);
+    if (rowIndex === 0) lines.push(`  | ${padded.map(() => "---").join(" | ")} |`);
+  }
+  return { rowCount: rows.length, colCount, lines };
 }
 function headerFooterRefs(doc, relById, pkg, kind) {
   const relType = kind === "header" ? REL.header : REL.footer;
@@ -6498,6 +6521,9 @@ async function renderWithHeadlessHtml(options) {
 // src/core/render/index.js
 var ALL_RENDERERS = ["word-com", "libreoffice", "headless-html"];
 var PDF_RENDERERS = ["word-com", "libreoffice"];
+function cleanReason(reason) {
+  return String(reason || "unavailable").trim().replace(/[.\s]+$/, "");
+}
 function rendererUnavailableHint(name) {
   if (name === "headless-html") {
     return "Install a browser with `npx playwright install chromium --only-shell` or set the browserPath option / DOCX_BROWSER_EXECUTABLE env var.";
@@ -6617,9 +6643,9 @@ async function renderDocumentPages(options) {
   for (const name of order) {
     const status = await checkRenderer(name, config);
     if (!status.available) {
-      unavailable.push(`${name}: ${status.reason || "unavailable"}`);
+      unavailable.push(`${name}: ${cleanReason(status.reason)}`);
       if (requestedRenderer) {
-        throw new DocxError(`Renderer "${name}" is not available: ${status.reason || "unavailable"}.`, {
+        throw new DocxError(`Renderer "${name}" is not available: ${cleanReason(status.reason)}.`, {
           code: "ERENDERER",
           hint: rendererUnavailableHint(name)
         });
@@ -6710,9 +6736,9 @@ async function exportDocumentPdf(options) {
   for (const name of order) {
     const status = await checkRenderer(name, config);
     if (!status.available) {
-      unavailable.push(`${name}: ${status.reason || "unavailable"}`);
+      unavailable.push(`${name}: ${cleanReason(status.reason)}`);
       if (requestedRenderer) {
-        throw new DocxError(`Renderer "${name}" is not available: ${status.reason || "unavailable"}.`, {
+        throw new DocxError(`Renderer "${name}" is not available: ${cleanReason(status.reason)}.`, {
           code: "ERENDERER",
           hint: rendererUnavailableHint(name)
         });

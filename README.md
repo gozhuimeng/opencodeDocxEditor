@@ -189,7 +189,7 @@ docx_create → docx_append_markdown / docx_edit / docx_add_table / docx_add_ima
 
 ```bash
 npm install
-npm test        # node --test test/  （31 项：核心 / 工具 / 渲染）
+npm test        # node --test test/  （32 项：核心 / 工具 / 渲染）
 npm run build   # esbuild 打包 src/plugin.js → dist/index.js（外部依赖不打包）
 npm pack        # 生成 npm 发布包（prepack 会自动 build）
 ```

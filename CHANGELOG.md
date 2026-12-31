@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.1.0
+
+First stable release: the 0.0.x line (including the verified 0.0.4 fixes) is promoted to `main`.
+
+- Includes all 0.0.4 fixes: Word COM probe timeout/caching, PDF export directory creation and
+  renderer hints, strict base64/data URL image validation, and Windows console-hide mitigation.
+- `docx_read`: merged-table text preview now keeps the visual grid aligned — `gridSpan` columns
+  and `vMerge` continuation cells are emitted as empty placeholder cells, and `colCount`
+  reflects the rendered column count instead of the raw `w:tc` count.
+- Renderer unavailable/failure messages no longer end with a double period (for example
+  `Configured browser executable not found ... Hint: ... auto-detect.`).
+- Tests: 32 total.
+
 ## 0.0.4
 
 Fixes from the Windows test round (issues 1-4 + cmd-window observation).

@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.0.3
+
+- Fix page images not reaching the model (test report D2):
+  - `docx_render_page` is now registered as a direct tool (`codemode: false`) instead of a
+    Code Mode tool, because in OpenCode V2 a tool invoked inside Code Mode `execute` only
+    relays its text projection to the model. Direct tool calls pass the returned image
+    attachments through to the model.
+  - Image file parts now use base64 `data:image/png;base64,...` URIs instead of `file://`
+    URIs (Code Mode drops non-`data:` URIs).
+  - The tool summary and description tell the model to fall back to the built-in `read`
+    tool on the saved PNG paths (`saved`) if the attachments are not visible.
+- Tests updated for the direct-tool registration, base64 file parts, and read-tool note.
+
 ## 0.0.2
 
 Fixes from the first manual test round.

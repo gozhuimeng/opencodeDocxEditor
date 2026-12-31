@@ -1,7 +1,7 @@
 import fs from "node:fs/promises"
 import path from "node:path"
 import { DocxError, errorMessage } from "./errors.js"
-import { displayPath, resolveUserPath, toFileUrl, writeDocxWithBackup, atomicWrite, fileExists } from "./core/backup.js"
+import { displayPath, resolveUserPath, writeDocxWithBackup, atomicWrite, fileExists } from "./core/backup.js"
 import { DocumentModel } from "./core/document.js"
 import { DocxPackage } from "./core/package.js"
 import { createBlankPackage } from "./core/template.js"
@@ -518,7 +518,7 @@ export function createDocxTools({ baseDir, config } = {}) {
   tools.push({
     name: "render_page",
     description:
-      "Render selected pages of a Word document to PNG images and return them as image attachments so you can visually judge layout, styles, alignment, spacing and page breaks. Renderer chain (auto): word-com (Windows + Microsoft Word, highest fidelity) -> libreoffice (soffice, high fidelity) -> headless-html (docx -> HTML -> Paged.js -> headless Chromium from the Playwright cache; medium fidelity, approximate layout for complex elements, watermarks not drawn, TOC shown as placeholder). Images are saved under .docx-preview/<name>/page-N.png next to the document by default. Pagination of the renderer is authoritative for page numbers; the document text itself is not modified.",
+      "Render selected pages of a Word document to PNG images so you can visually judge layout, styles, alignment, spacing and page breaks. This is a direct tool (not routed through Code Mode execute) and returns the PNGs as image attachments, so you can see them directly. The PNGs are also saved under .docx-preview/<name>/page-N.png next to the document by default; if an image is not visible in your context, call the read tool on its saved path (e.g. read {path: \"demo/.docx-preview/report/page-1.png\"}) to view it. Renderer chain (auto): word-com (Windows + Microsoft Word, highest fidelity) -> libreoffice (soffice, high fidelity) -> headless-html (docx -> HTML -> Paged.js -> headless Chromium from the Playwright cache; medium fidelity, approximate layout for complex elements, watermarks not drawn, TOC shown as placeholder). Pagination of the renderer is authoritative for page numbers; the document text itself is not modified.",
     input: {
       type: "object",
       properties: {
@@ -562,11 +562,21 @@ export function createDocxTools({ baseDir, config } = {}) {
         truncated: res.truncated,
         ...(res.truncated ? { truncationNote: `Requested ${res.requestedPages} pages but maxPages=${res.maxPages}; only the first ${res.pages.length} were rendered. Call again with 1-based pages to see the rest.` } : {}),
         warnings: res.warnings?.length ? res.warnings : undefined,
-        note: "Each PNG is attached below. Use them to verify layout/styles; edit and render again after changes.",
+        note:
+          "PNG images are attached to this tool result (base64 image/png file parts). If you cannot see them in your context, " +
+          "call the read tool on each path in `saved` to view the page images, then edit and render again after changes.",
       }
+      // Image file parts use base64 data URLs: OpenCode keeps data: parts in Code Mode's
+      // outer files array (file:// URIs are dropped there) and relays them as attachments
+      // for direct tool calls such as this one.
       const content = [
         { type: "text", text: JSON.stringify(summary, null, 2) },
-        ...files.map((f) => ({ type: "file", uri: toFileUrl(f.file), mime: "image/png", name: `page-${f.page}.png` })),
+        ...files.map((f) => ({
+          type: "file",
+          uri: `data:image/png;base64,${f.buffer.toString("base64")}`,
+          mime: "image/png",
+          name: `page-${f.page}.png`,
+        })),
       ]
       return {
         content,
@@ -575,7 +585,28 @@ export function createDocxTools({ baseDir, config } = {}) {
     },
   })
 
-  return tools
+  return withErrorHints(tools)
 }
 
-export { PLUGIN_ID, PLUGIN_VERSION, errorMessage, DocxPackage, parseLengthToCm, applyPageSetupToSectPr }
+/**
+ * OpenCode surfaces only error.message from a failing tool, so fold DocxError.hint
+ * into the message to make remediation advice (e.g. sofficePath) visible to the model.
+ */
+function withErrorHints(tools) {
+  return tools.map((tool) => ({
+    ...tool,
+    execute: async (input, context) => {
+      try {
+        return await tool.execute(input, context)
+      } catch (error) {
+        if (error instanceof DocxError && error.hint && !String(error.message).includes("Hint:")) {
+          const base = String(error.message).replace(/[.\s]+$/, "")
+          throw new DocxError(`${base}.\nHint: ${error.hint}`, { code: error.code, cause: error })
+        }
+        throw error
+      }
+    },
+  }))
+}
+
+export { PLUGIN_ID, PLUGIN_VERSION, errorMessage, DocxPackage, parseLengthToCm, applyPageSetupToSectPr, withErrorHints }

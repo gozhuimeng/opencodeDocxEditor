@@ -53,7 +53,8 @@ test("plugin setup registers the docx namespace and all nine tools", async () =>
   )
   for (const tool of added) {
     assert.equal(tool.options.namespace, "docx")
-    assert.equal(tool.options.codemode, true)
+    // render_page is a direct tool so its image attachments reach the model; the rest run in Code Mode.
+    assert.equal(tool.options.codemode, tool.name !== "render_page")
     assert.equal(tool.input.type, "object")
     assert.ok(typeof tool.description === "string" && tool.description.length > 20)
   }
@@ -210,7 +211,30 @@ test("docx_export_pdf and docx_render_page report missing renderers clearly on t
   if (process.platform !== "win32" && !findSoffice({})) {
     await assert.rejects(
       () => call(tools, "export_pdf", { path: "a.docx", renderer: "libreoffice" }),
-      (error) => error instanceof DocxError && error.code === "ERENDERER" && /not available/i.test(error.message),
+      (error) =>
+        error instanceof DocxError &&
+        error.code === "ERENDERER" &&
+        /not available/i.test(error.message) &&
+        /Hint:/.test(error.message) &&
+        /sofficePath/.test(error.message),
+    )
+    // tool_export_pdf also creates missing output parent directories before conversion (then fails for lack of a renderer here)
+    const nested = path.join("导出 结果", "报告 最终.pdf")
+    await assert.rejects(() => call(tools, "export_pdf", { path: "a.docx", outputPath: nested }), (error) => error instanceof DocxError)
+    assert.ok(await exists(path.join(dir, "导出 结果")))
+    // auto mode error must include the remediation hint in the visible message
+    await assert.rejects(
+      () => call(tools, "export_pdf", { path: "a.docx" }),
+      (error) =>
+        error instanceof DocxError &&
+        error.code === "ERENDERER" &&
+        /Hint:/.test(error.message) &&
+        /sofficePath/.test(error.message),
+    )
+    // regular tool errors also surface their hints
+    await assert.rejects(
+      () => call(tools, "create", { path: "a.docx" }),
+      (error) => error instanceof DocxError && /already exists/.test(error.message),
     )
     await assert.rejects(
       () => call(tools, "render_page", { path: "a.docx", renderer: "libreoffice" }),
@@ -249,4 +273,20 @@ test("legacy .doc read works with a real OLE .doc file when one is available on 
   assert.match(res.content, /legacy binary \.doc — read-only/)
   assert.match(res.content, /--- Body ---/)
   assert.ok(res.content.length > 200)
+})
+
+test("docx_add_image accepts base64 data URLs and keeps the aspect ratio", async () => {
+  const dir = await makeTempDir()
+  const tools = createDocxTools({ baseDir: dir, config: {} })
+  await call(tools, "create", { path: "img.docx" })
+  const png = await makePngBuffer(120, 60)
+  const dataUrl = `data:image/png;base64,${png.toString("base64").slice(0, 20)}\n${png.toString("base64").slice(20)}`
+  const res = await call(tools, "add_image", { path: "img.docx", image: dataUrl, width: "5cm", alt: "data-url-image" })
+  assert.match(res.content, /"firstIndex": 1/)
+  const read = await call(tools, "read", { path: "img.docx" })
+  assert.match(read.content, /\[image:data-url-image\]/)
+  const model = await DocumentModel.load(path.join(dir, "img.docx"))
+  const extent = model.doc.getElementsByTagName("wp:extent")[0]
+  assert.equal(Number(extent.getAttribute("cx")), 5 * 360000)
+  assert.equal(Number(extent.getAttribute("cy")), 2.5 * 360000)
 })

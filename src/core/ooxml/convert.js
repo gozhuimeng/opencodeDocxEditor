@@ -41,13 +41,21 @@ export function sniffImageExt(buffer) {
   return null
 }
 
+const SUPPORTED_IMAGE_EXTS = new Set(["png", "jpeg", "gif", "bmp", "webp"])
+
+function normalizeImageExt(ext) {
+  const value = String(ext || "").toLowerCase()
+  if (value === "jpg" || value === "pjpeg") return "jpeg"
+  return SUPPORTED_IMAGE_EXTS.has(value) ? value : null
+}
+
 function extFromName(name) {
   const m = /\.([a-zA-Z0-9]+)$/.exec(name || "")
   if (!m) return null
-  const ext = m[1].toLowerCase()
-  if (ext === "jpg") return "jpeg"
-  return ["png", "jpeg", "gif", "bmp", "webp"].includes(ext) ? ext : null
+  return normalizeImageExt(m[1])
 }
+
+
 
 /**
  * Load image bytes from a local path, data URL, or http(s) URL.
@@ -56,12 +64,24 @@ function extFromName(name) {
 export async function loadImage(src, baseDir) {
   const value = String(src ?? "").trim()
   if (!value) throw new DocxError("Empty image source.", { code: "EIMAGE" })
-  const dataUrl = /^data:(image\/[a-zA-Z0-9.+-]+);base64,(.+)$/s.exec(value)
-  if (dataUrl) {
+  if (/^data:/i.test(value)) {
+    const dataUrl = /^data:(image\/[a-zA-Z0-9.+-]+)(?:;[^,;]*)*;base64,([\s\S]+)$/i.exec(value)
+    if (!dataUrl) {
+      throw new DocxError('Unsupported data URL image. Use "data:image/png;base64,<base64 data>" (png, jpeg, gif, bmp or webp).', {
+        code: "EIMAGE",
+      })
+    }
     const mime = dataUrl[1].toLowerCase()
-    const buffer = Buffer.from(dataUrl[2], 16)
-    const ext = sniffImageExt(buffer) ?? extFromName(mime.replace("image/", "").replace("jpg", "jpeg"))
-    if (!ext) throw new DocxError(`Unsupported inline image type "${mime}".`, { code: "EIMAGE" })
+    const base64 = dataUrl[2].replace(/\s+/g, "")
+    if (!base64 || !/^[A-Za-z0-9+/]+={0,2}$/.test(base64) || base64.length % 4 === 1) {
+      throw new DocxError(`Inline image data URL is not valid base64 (${mime}).`, { code: "EIMAGE" })
+    }
+    const padded = base64.length % 4 === 0 ? base64 : base64 + "=".repeat(4 - (base64.length % 4))
+    const buffer = Buffer.from(padded, "base64")
+    const ext = sniffImageExt(buffer)
+    if (!ext) {
+      throw new DocxError(`Data URL (${mime}) does not contain a valid png, jpeg, gif, bmp or webp image.`, { code: "EIMAGE" })
+    }
     return { buffer, ext, name: `image.${ext}` }
   }
   if (/^https?:\/\//i.test(value)) {

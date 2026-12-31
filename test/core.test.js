@@ -186,6 +186,11 @@ test("table operations: insert, update cell, add/delete rows, merge cells", asyn
   assert.ok(tbl.getElementsByTagName("w:vMerge").length >= 1)
   const text = await describeDocx(model, { include: [] })
   assert.match(text, /two/)
+  assert.match(text, /TABLE 3x3/)
+  // Merged cells keep the grid aligned: colspan/vMerge continuations are blank placeholders.
+  assert.match(text, /\| A<br>B<br>1<br>two \|  \| C \|/)
+  assert.match(text, /\| --- \| --- \| --- \|/)
+  assert.match(text, /\|  \|  \| 3 \|/)
   assert.match(text, /\| 7 \| 8 \| 9 \|/)
 })
 
@@ -326,4 +331,40 @@ test("new numbering definitions are appended cleanly to existing numbering parts
   const docText = await describeDocx(reloaded, { include: [] })
   assert.match(docText, /List \[list level=1 bullet\]: a/)
   assert.match(docText, /List \[list level=1 bullet\]: c/)
+})
+
+test("insert_image accepts base64 data URLs (including whitespace and MIME parameters)", async () => {
+  const dir = await makeTempDir()
+  const model = await newModel(dir)
+  const png = await makePngBuffer(160, 80)
+  const base64 = png.toString("base64").replace(/(.{40})/g, "$1\n  ")
+  const dataUrl = `data:image/png;charset=utf-8;base64,${base64}`
+  await applyEditOps(model, [{ op: "insert_image", image: dataUrl, width: 4, alt: "inline logo" }])
+  const file = path.join(dir, "dataurl.docx")
+  await fs.writeFile(file, await model.pkg.toBuffer())
+  const reloaded = await DocumentModel.load(file)
+  assert.ok(reloaded.pkg.has("word/media/image1.png"))
+  const media = await reloaded.pkg.readBuffer("word/media/image1.png")
+  assert.deepEqual(media, png)
+  const text = await describeDocx(reloaded, { include: [] })
+  assert.match(text, /\[image:inline logo\]/)
+  // width 4cm, aspect ratio 160:80 -> 2cm
+  const extent = reloaded.doc.getElementsByTagName("wp:extent")[0]
+  assert.equal(Number(extent.getAttribute("cx")), 4 * 360000)
+  assert.equal(Number(extent.getAttribute("cy")), 2 * 360000)
+  // Unsupported / malformed data URLs produce a clear error
+  await assert.rejects(() => applyEditOps(model, [{ op: "insert_image", image: "data:text/plain;base64,aGVsbG8=" }]), /Unsupported data URL image/)
+  // Invalid base64 characters must be rejected instead of writing a corrupted image
+  const before = model.blockCount()
+  await assert.rejects(
+    () => applyEditOps(model, [{ op: "insert_image", image: "data:image/png;base64,!!!notbase64!!!" }]),
+    /not valid base64/,
+  )
+  // Valid base64 that is not an image (magic bytes / length check) is rejected too
+  await assert.rejects(
+    () => applyEditOps(model, [{ op: "insert_image", image: "data:image/png;base64,aGVsbG8gd29ybGQhIQ==" }]),
+    /does not contain a valid png, jpeg, gif, bmp or webp image/,
+  )
+  assert.equal(model.blockCount(), before)
+  assert.equal(reloaded.pkg.parts().filter((p) => p.startsWith("word/media/")).length, 1)
 })

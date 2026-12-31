@@ -14,6 +14,8 @@ export function runProcess(command, args, { timeoutMs = 120000, cwd, env, signal
         cwd,
         env: env ? { ...process.env, ...env } : process.env,
         windowsHide: true,
+        detached: false,
+        shell: false,
         stdio: ["ignore", "pipe", "pipe"],
       })
     } catch (error) {

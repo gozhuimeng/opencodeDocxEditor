@@ -3,7 +3,7 @@ import { Plugin } from "@opencode/plugin";
 
 // src/constants.js
 var PLUGIN_ID = "opencode-docx-editor";
-var PLUGIN_VERSION = "0.0.1";
+var PLUGIN_VERSION = "0.1.0";
 var NS = {
   w: "http://schemas.openxmlformats.org/wordprocessingml/2006/main",
   r: "http://schemas.openxmlformats.org/officeDocument/2006/relationships",
@@ -370,11 +370,6 @@ function displayPath(baseDir, absolutePath) {
   const rel = path.relative(baseDir, absolutePath);
   if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) return absolutePath;
   return rel.split(path.sep).join("/");
-}
-function toFileUrl(absolutePath) {
-  let resolved = path.resolve(absolutePath).replace(/\\/g, "/");
-  if (!resolved.startsWith("/")) resolved = `/${resolved}`;
-  return `file://${encodeURI(resolved).replace(/#/g, "%23").replace(/\?/g, "%3F")}`;
 }
 async function atomicWrite(filePath, data) {
   await fs.mkdir(path.dirname(filePath), { recursive: true });
@@ -3018,22 +3013,38 @@ function sniffImageExt(buffer) {
   if (buffer.toString("ascii", 0, 4) === "RIFF" && buffer.toString("ascii", 8, 12) === "WEBP") return "webp";
   return null;
 }
+var SUPPORTED_IMAGE_EXTS = /* @__PURE__ */ new Set(["png", "jpeg", "gif", "bmp", "webp"]);
+function normalizeImageExt(ext) {
+  const value = String(ext || "").toLowerCase();
+  if (value === "jpg" || value === "pjpeg") return "jpeg";
+  return SUPPORTED_IMAGE_EXTS.has(value) ? value : null;
+}
 function extFromName(name) {
   const m = /\.([a-zA-Z0-9]+)$/.exec(name || "");
   if (!m) return null;
-  const ext = m[1].toLowerCase();
-  if (ext === "jpg") return "jpeg";
-  return ["png", "jpeg", "gif", "bmp", "webp"].includes(ext) ? ext : null;
+  return normalizeImageExt(m[1]);
 }
 async function loadImage(src, baseDir) {
   const value = String(src ?? "").trim();
   if (!value) throw new DocxError("Empty image source.", { code: "EIMAGE" });
-  const dataUrl = /^data:(image\/[a-zA-Z0-9.+-]+);base64,(.+)$/s.exec(value);
-  if (dataUrl) {
+  if (/^data:/i.test(value)) {
+    const dataUrl = /^data:(image\/[a-zA-Z0-9.+-]+)(?:;[^,;]*)*;base64,([\s\S]+)$/i.exec(value);
+    if (!dataUrl) {
+      throw new DocxError('Unsupported data URL image. Use "data:image/png;base64,<base64 data>" (png, jpeg, gif, bmp or webp).', {
+        code: "EIMAGE"
+      });
+    }
     const mime = dataUrl[1].toLowerCase();
-    const buffer2 = Buffer.from(dataUrl[2], 16);
-    const ext2 = sniffImageExt(buffer2) ?? extFromName(mime.replace("image/", "").replace("jpg", "jpeg"));
-    if (!ext2) throw new DocxError(`Unsupported inline image type "${mime}".`, { code: "EIMAGE" });
+    const base64 = dataUrl[2].replace(/\s+/g, "");
+    if (!base64 || !/^[A-Za-z0-9+/]+={0,2}$/.test(base64) || base64.length % 4 === 1) {
+      throw new DocxError(`Inline image data URL is not valid base64 (${mime}).`, { code: "EIMAGE" });
+    }
+    const padded = base64.length % 4 === 0 ? base64 : base64 + "=".repeat(4 - base64.length % 4);
+    const buffer2 = Buffer.from(padded, "base64");
+    const ext2 = sniffImageExt(buffer2);
+    if (!ext2) {
+      throw new DocxError(`Data URL (${mime}) does not contain a valid png, jpeg, gif, bmp or webp image.`, { code: "EIMAGE" });
+    }
     return { buffer: buffer2, ext: ext2, name: `image.${ext2}` };
   }
   if (/^https?:\/\//i.test(value)) {
@@ -4748,19 +4759,42 @@ function formatRunLine(p, relById, pkg) {
   }
   return JSON.stringify(out);
 }
+function tableCellText(tc) {
+  const paras = childElements(tc).filter((c) => c.tagName === "w:p");
+  return paras.map((p) => visibleTextWithFields(p).replace(/\n/g, "<br>").replace(/\|/g, "\\|").trim()).join("<br>");
+}
+function tableCellMerge(tc) {
+  const tcPr = childElements(tc).find((c) => c.tagName === "w:tcPr");
+  const gsEl = tcPr ? childElements(tcPr).find((c) => c.tagName === "w:gridSpan") : null;
+  const gridSpan = Math.max(1, Number(gsEl ? attr(gsEl, "w:val") : 1) || 1);
+  const vmEl = tcPr ? childElements(tcPr).find((c) => c.tagName === "w:vMerge") : null;
+  const vMerge = vmEl ? attr(vmEl, "w:val") || "continue" : null;
+  return { gridSpan, vMerge };
+}
 function describeTable(tbl) {
   const rows = childElements(tbl).filter((c) => c.tagName === "w:tr");
-  const lines = [];
-  rows.forEach((tr, rowIndex) => {
+  const grid = [];
+  let colCount = 0;
+  for (const tr of rows) {
     const cells = childElements(tr).filter((c) => c.tagName === "w:tc");
-    const texts = cells.map((tc) => {
-      const paras = childElements(tc).filter((c) => c.tagName === "w:p");
-      return paras.map((p) => visibleTextWithFields(p).replace(/\n/g, "<br>").replace(/\|/g, "\\|").trim()).join("<br>");
-    });
-    lines.push(`  | ${texts.join(" | ")} |`);
-    if (rowIndex === 0) lines.push(`  | ${cells.map(() => "---").join(" | ")} |`);
-  });
-  return { rowCount: rows.length, colCount: Math.max(0, ...rows.map((r) => childElements(r).filter((c) => c.tagName === "w:tc").length)), lines };
+    const row = [];
+    for (const tc of cells) {
+      const { gridSpan, vMerge } = tableCellMerge(tc);
+      const text = vMerge === "continue" ? "" : tableCellText(tc);
+      row.push(text);
+      for (let i = 1; i < gridSpan; i += 1) row.push("");
+    }
+    colCount = Math.max(colCount, row.length);
+    grid.push(row);
+  }
+  const lines = [];
+  for (const [rowIndex, row] of grid.entries()) {
+    const padded = [...row];
+    while (padded.length < colCount) padded.push("");
+    lines.push(`  | ${padded.join(" | ")} |`);
+    if (rowIndex === 0) lines.push(`  | ${padded.map(() => "---").join(" | ")} |`);
+  }
+  return { rowCount: rows.length, colCount, lines };
 }
 function headerFooterRefs(doc, relById, pkg, kind) {
   const relType = kind === "header" ? REL.header : REL.footer;
@@ -5145,6 +5179,8 @@ function runProcess(command, args, { timeoutMs = 12e4, cwd, env, signal } = {}) 
         cwd,
         env: env ? { ...process.env, ...env } : process.env,
         windowsHide: true,
+        detached: false,
+        shell: false,
         stdio: ["ignore", "pipe", "pipe"]
       });
     } catch (error) {
@@ -5330,31 +5366,59 @@ function findPowerShell(env = process.env, platform = process.platform) {
   }
   return findOnPath(["powershell.exe", "pwsh.exe", "powershell", "pwsh"], env, platform);
 }
+function interpretWordProbe(res, timeoutMs = 0) {
+  const stdout = String(res?.stdout ?? "").trim();
+  const stderr = String(res?.stderr ?? "").trim();
+  const okMatch = /(?:^|\n)\s*OK\s+(\S+)/.exec(stdout);
+  if (okMatch) return { available: true, version: okMatch[1] };
+  if (res?.timedOut) {
+    const seconds = timeoutMs > 0 ? ` after ${Math.round(timeoutMs / 1e3)}s` : "";
+    return { available: false, transient: true, reason: `Word COM probe timed out${seconds}` };
+  }
+  const errMatch = /(?:^|\n)\s*ERR\s+([\s\S]*)$/.exec(stdout);
+  if (errMatch) {
+    const reason = errMatch[1].trim().replace(/\s+/g, " ");
+    return { available: false, reason: (reason || "Word COM unavailable").slice(0, 300) };
+  }
+  const detail = (stderr || stdout).replace(/\s+/g, " ").slice(0, 300);
+  return { available: false, reason: detail || `PowerShell exit ${res?.code ?? "unknown"}` };
+}
 async function isWordComAvailable(config = {}, env = process.env, platform = process.platform) {
   if (platform !== "win32") return { available: false, reason: "not-windows" };
   if (config.disableWordCom === true) return { available: false, reason: "disabled" };
   const key = `${platform}:${env.SystemRoot || ""}`;
-  if (cachedAvailability && cachedAvailability.key === key) return cachedAvailability.value;
+  const now = Date.now();
+  if (cachedAvailability && cachedAvailability.key === key && (cachedAvailability.expiresAt === null || now < cachedAvailability.expiresAt)) {
+    return cachedAvailability.value;
+  }
   const ps = findPowerShell(env, platform);
+  const probeTimeoutMs = Number(config.timeoutMs) > 0 ? Math.max(6e4, Number(config.timeoutMs)) : 12e4;
   if (!ps) {
-    const value2 = { available: false, reason: "no-powershell" };
-    cachedAvailability = { key, value: value2 };
+    const value2 = { available: false, reason: "PowerShell was not found (needed to automate Microsoft Word)" };
+    cachedAvailability = { key, value: value2, expiresAt: now + 6e4 };
     return value2;
   }
-  const script = "$ErrorActionPreference='Stop'; try { $w = New-Object -ComObject Word.Application; $v = $w.Version; $w.Quit(); [Console]::Out.Write('OK ' + $v) } catch { [Console]::Out.Write('ERR ' + $_.Exception.Message); exit 1 }";
-  const res = await runProcess(ps, ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script], {
-    timeoutMs: 45e3,
-    env
-  });
-  const ok = res.code === 0 && /^OK\s/.test(res.stdout.trim());
-  const value = ok ? { available: true, version: res.stdout.trim().slice(3), powershell: ps } : { available: false, reason: (res.stdout + res.stderr).trim().slice(0, 300) || "word-not-installed", powershell: ps };
-  cachedAvailability = { key, value };
+  const script = "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; $ErrorActionPreference='Stop'; try { $w = New-Object -ComObject Word.Application; $v = $w.Version; [Console]::Out.Write('OK ' + $v); try { $w.Quit() } catch {} } catch { [Console]::Out.Write('ERR ' + $_.Exception.Message); exit 1 }";
+  const res = await runProcess(
+    ps,
+    ["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-ExecutionPolicy", "Bypass", "-Command", script],
+    { timeoutMs: probeTimeoutMs, env }
+  );
+  const parsed = interpretWordProbe(res, probeTimeoutMs);
+  const value = { ...parsed, powershell: ps };
+  if (parsed.available) {
+    cachedAvailability = { key, value, expiresAt: null };
+  } else if (parsed.transient || !String((res.stdout || "") + (res.stderr || "")).trim()) {
+    cachedAvailability = null;
+  } else {
+    cachedAvailability = { key, value, expiresAt: now + 6e4 };
+  }
   return value;
 }
 async function convertWithWordCom(options) {
   const { inputPath, outputPath } = options;
   const timeoutMs = options.timeoutMs ?? 18e4;
-  const availability = await isWordComAvailable({}, process.env, process.platform);
+  const availability = await isWordComAvailable({ timeoutMs: options.timeoutMs }, process.env, process.platform);
   if (!availability.available) {
     throw new DocxError(`Microsoft Word COM automation is unavailable (${availability.reason || "unknown reason"}).`, {
       code: "EWORDCOM"
@@ -5367,6 +5431,7 @@ async function convertWithWordCom(options) {
   [Parameter(Mandatory = $true)][string]$OutputPath
 )
 $ErrorActionPreference = 'Stop'
+try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch {}
 $word = $null
 $doc = $null
 try {
@@ -5394,6 +5459,8 @@ try {
       [
         "-NoProfile",
         "-NonInteractive",
+        "-WindowStyle",
+        "Hidden",
         "-ExecutionPolicy",
         "Bypass",
         "-File",
@@ -6041,7 +6108,7 @@ async function buildDocxHtml(model) {
     }
     const rows = childElements(tbl).filter((c) => c.tagName === "w:tr");
     const active = /* @__PURE__ */ new Map();
-    let rowsHtml = "";
+    const rowEntries = [];
     for (const tr of rows) {
       const cells = childElements(tr).filter((c) => c.tagName === "w:tc");
       const entries = [];
@@ -6069,12 +6136,15 @@ async function buildDocxHtml(model) {
         if (vMerge === "restart") for (let c = col; c < col + gridSpan; c += 1) active.set(c, entry);
         col += gridSpan;
       }
+      rowEntries.push(entries);
+    }
+    let rowsHtml = "";
+    for (const entries of rowEntries) {
       let cellsHtml = "";
       for (const entry of entries) {
         if (entry.coveredBy) continue;
         const { tc, tcPr } = entry;
         const cellCss = [];
-        if (entry.colSpan > 1) cellCss.push(`colspan="${entry.colSpan}"`);
         const spanAttr = entry.rowSpan > 1 ? ` rowspan="${entry.rowSpan}"` : "";
         const colspanAttr = entry.colSpan > 1 ? ` colspan="${entry.colSpan}"` : "";
         if (borders.top) cellCss.push(`border-top:${borders.top};`);
@@ -6433,7 +6503,7 @@ async function renderWithHeadlessHtml(options) {
         localCount: renderedCount,
         totalPages: pageCount
       });
-      await page.addStyleTag({ content: overrideCss });
+      if (overrideCss.trim()) await page.addStyleTag({ content: overrideCss });
       for (const { global, local } of localWanted) {
         if (local > renderedCount) continue;
         const locator = page.locator(".pagedjs_page").nth(local - 1);
@@ -6451,6 +6521,18 @@ async function renderWithHeadlessHtml(options) {
 // src/core/render/index.js
 var ALL_RENDERERS = ["word-com", "libreoffice", "headless-html"];
 var PDF_RENDERERS = ["word-com", "libreoffice"];
+function cleanReason(reason) {
+  return String(reason || "unavailable").trim().replace(/[.\s]+$/, "");
+}
+function rendererUnavailableHint(name) {
+  if (name === "headless-html") {
+    return "Install a browser with `npx playwright install chromium --only-shell` or set the browserPath option / DOCX_BROWSER_EXECUTABLE env var.";
+  }
+  if (name === "libreoffice") {
+    return "Install LibreOffice or set the sofficePath option / DOCX_SOFFICE_PATH env var.";
+  }
+  return "Microsoft Word COM is only available on Windows with desktop Word installed.";
+}
 function normalizeRenderConfig(options = {}) {
   const raw = options && typeof options === "object" ? options : {};
   const order = Array.isArray(raw.rendererOrder) ? raw.rendererOrder.filter((name) => ALL_RENDERERS.includes(name)) : ALL_RENDERERS;
@@ -6561,11 +6643,11 @@ async function renderDocumentPages(options) {
   for (const name of order) {
     const status = await checkRenderer(name, config);
     if (!status.available) {
-      unavailable.push(`${name}: ${status.reason || "unavailable"}`);
+      unavailable.push(`${name}: ${cleanReason(status.reason)}`);
       if (requestedRenderer) {
-        throw new DocxError(`Renderer "${name}" is not available: ${status.reason || "unavailable"}.`, {
+        throw new DocxError(`Renderer "${name}" is not available: ${cleanReason(status.reason)}.`, {
           code: "ERENDERER",
-          hint: name === "headless-html" ? "Install a browser with `npx playwright install chromium --only-shell` or set the browserPath option." : name === "libreoffice" ? "Install LibreOffice or set the sofficePath option / DOCX_SOFFICE_PATH env var." : "Microsoft Word COM is only available on Windows with desktop Word installed."
+          hint: rendererUnavailableHint(name)
         });
       }
       continue;
@@ -6641,15 +6723,25 @@ async function exportDocumentPdf(options) {
     throw new DocxError(`Unknown PDF renderer "${requestedRenderer}". Use auto, word-com or libreoffice.`, { code: "EARGS" });
   }
   await ensureInputExists(options.filePath);
+  try {
+    await fsp3.mkdir(path9.dirname(options.outputPath), { recursive: true });
+  } catch (error) {
+    throw new DocxError(`Cannot create output directory "${path9.dirname(options.outputPath)}": ${errorMessage(error)}`, {
+      code: "EOUTPUT"
+    });
+  }
   const order = requestedRenderer ? [requestedRenderer] : config.pdfRendererOrder;
   const unavailable = [];
   const failures = [];
   for (const name of order) {
     const status = await checkRenderer(name, config);
     if (!status.available) {
-      unavailable.push(`${name}: ${status.reason || "unavailable"}`);
+      unavailable.push(`${name}: ${cleanReason(status.reason)}`);
       if (requestedRenderer) {
-        throw new DocxError(`Renderer "${name}" is not available: ${status.reason || "unavailable"}.`, { code: "ERENDERER" });
+        throw new DocxError(`Renderer "${name}" is not available: ${cleanReason(status.reason)}.`, {
+          code: "ERENDERER",
+          hint: rendererUnavailableHint(name)
+        });
       }
       continue;
     }
@@ -7119,7 +7211,7 @@ function createDocxTools({ baseDir, config } = {}) {
   });
   tools.push({
     name: "render_page",
-    description: "Render selected pages of a Word document to PNG images and return them as image attachments so you can visually judge layout, styles, alignment, spacing and page breaks. Renderer chain (auto): word-com (Windows + Microsoft Word, highest fidelity) -> libreoffice (soffice, high fidelity) -> headless-html (docx -> HTML -> Paged.js -> headless Chromium from the Playwright cache; medium fidelity, approximate layout for complex elements, watermarks not drawn, TOC shown as placeholder). Images are saved under .docx-preview/<name>/page-N.png next to the document by default. Pagination of the renderer is authoritative for page numbers; the document text itself is not modified.",
+    description: 'Render selected pages of a Word document to PNG images so you can visually judge layout, styles, alignment, spacing and page breaks. This is a direct tool (not routed through Code Mode execute) and returns the PNGs as image attachments, so you can see them directly. The PNGs are also saved under .docx-preview/<name>/page-N.png next to the document by default; if an image is not visible in your context, call the read tool on its saved path (e.g. read {path: "demo/.docx-preview/report/page-1.png"}) to view it. Renderer chain (auto): word-com (Windows + Microsoft Word, highest fidelity) -> libreoffice (soffice, high fidelity) -> headless-html (docx -> HTML -> Paged.js -> headless Chromium from the Playwright cache; medium fidelity, approximate layout for complex elements, watermarks not drawn, TOC shown as placeholder). Pagination of the renderer is authoritative for page numbers; the document text itself is not modified.',
     input: {
       type: "object",
       properties: {
@@ -7163,11 +7255,16 @@ function createDocxTools({ baseDir, config } = {}) {
         truncated: res.truncated,
         ...res.truncated ? { truncationNote: `Requested ${res.requestedPages} pages but maxPages=${res.maxPages}; only the first ${res.pages.length} were rendered. Call again with 1-based pages to see the rest.` } : {},
         warnings: res.warnings?.length ? res.warnings : void 0,
-        note: "Each PNG is attached below. Use them to verify layout/styles; edit and render again after changes."
+        note: "PNG images are attached to this tool result (base64 image/png file parts). If you cannot see them in your context, call the read tool on each path in `saved` to view the page images, then edit and render again after changes."
       };
       const content = [
         { type: "text", text: JSON.stringify(summary, null, 2) },
-        ...files.map((f) => ({ type: "file", uri: toFileUrl(f.file), mime: "image/png", name: `page-${f.page}.png` }))
+        ...files.map((f) => ({
+          type: "file",
+          uri: `data:image/png;base64,${f.buffer.toString("base64")}`,
+          mime: "image/png",
+          name: `page-${f.page}.png`
+        }))
       ];
       return {
         content,
@@ -7175,7 +7272,24 @@ function createDocxTools({ baseDir, config } = {}) {
       };
     }
   });
-  return tools;
+  return withErrorHints(tools);
+}
+function withErrorHints(tools) {
+  return tools.map((tool) => ({
+    ...tool,
+    execute: async (input, context) => {
+      try {
+        return await tool.execute(input, context);
+      } catch (error) {
+        if (error instanceof DocxError && error.hint && !String(error.message).includes("Hint:")) {
+          const base = String(error.message).replace(/[.\s]+$/, "");
+          throw new DocxError(`${base}.
+Hint: ${error.hint}`, { code: error.code, cause: error });
+        }
+        throw error;
+      }
+    }
+  }));
 }
 
 // src/plugin.js
@@ -7192,7 +7306,8 @@ function createDocxPluginSetup({ createTools = createDocxTools, logger = console
         description: "Create, read, batch-edit (formatting-preserving), rewrite and visually verify Word documents (.docx; legacy .doc read-only). Typical loop: docx_create -> docx_append_markdown / docx_edit / docx_add_table / docx_add_image -> docx_read to verify structure and block indices -> docx_render_page to inspect the rendered pages as images and fix layout -> docx_export_pdf when a PDF is needed."
       });
       for (const tool of tools) {
-        editor.add({ ...tool, options: { namespace: "docx", codemode: true } });
+        const codemode = tool.name !== "render_page";
+        editor.add({ ...tool, options: { namespace: "docx", codemode } });
       }
     });
     logger?.log?.(`[opencode-docx-editor] loaded v${PLUGIN_VERSION} (namespace docx, ${tools.length} tools) from ${baseDir}`);

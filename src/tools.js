@@ -575,7 +575,27 @@ export function createDocxTools({ baseDir, config } = {}) {
     },
   })
 
-  return tools
+  return withErrorHints(tools)
 }
 
-export { PLUGIN_ID, PLUGIN_VERSION, errorMessage, DocxPackage, parseLengthToCm, applyPageSetupToSectPr }
+/**
+ * OpenCode surfaces only error.message from a failing tool, so fold DocxError.hint
+ * into the message to make remediation advice (e.g. sofficePath) visible to the model.
+ */
+function withErrorHints(tools) {
+  return tools.map((tool) => ({
+    ...tool,
+    execute: async (input, context) => {
+      try {
+        return await tool.execute(input, context)
+      } catch (error) {
+        if (error instanceof DocxError && error.hint && !String(error.message).includes("Hint:")) {
+          throw new DocxError(`${error.message}\nHint: ${error.hint}`, { code: error.code, cause: error })
+        }
+        throw error
+      }
+    },
+  }))
+}
+
+export { PLUGIN_ID, PLUGIN_VERSION, errorMessage, DocxPackage, parseLengthToCm, applyPageSetupToSectPr, withErrorHints }

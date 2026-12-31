@@ -8,6 +8,10 @@ import { parsePageSpec, describeRenderers, normalizeRenderConfig } from "../src/
 import { hasBrowser, resolveBrowserExecutable } from "../src/core/render/browser.js"
 import { rasterizePdfBuffer } from "../src/core/render/pdf.js"
 import { makeTempDir, exists } from "./support/helpers.js"
+import { createBlankPackage } from "../src/core/template.js"
+import { DocumentModel } from "../src/core/document.js"
+import { applyEditOps } from "../src/core/ops.js"
+import { buildDocxHtml } from "../src/core/render/docx-html.js"
 
 test("parsePageSpec parses single pages, ranges, lists, all, truncation and errors", () => {
   assert.deepEqual(parsePageSpec(undefined, 5, 5).pages, [1])
@@ -119,4 +123,30 @@ test("rasterizePdfBuffer converts PDF pages to PNG with the requested DPI", asyn
   assert.ok(Math.abs(res.images[0].height - 842) <= 2)
   const hi = await rasterizePdfBuffer(pdf, [1], 144)
   assert.ok(Math.abs(hi.images[0].width - 1190) <= 4)
+})
+
+test("headless-html table rendering emits final rowspan/colspan and keeps merged cells aligned", async () => {
+  const dir = await makeTempDir()
+  const pkg = await createBlankPackage()
+  const model = await DocumentModel.fromPackage(pkg, path.join(dir, "merge.docx"))
+  await applyEditOps(model, [
+    { op: "insert_table", rows: [["A", "B", "C"], ["1", "2", "已确认"], ["4", "5", "6"]], header: false },
+    { op: "merge_table_cells", index: 1, row: 1, col: 1, rowSpan: 2, colSpan: 2 },
+  ])
+  const built = await buildDocxHtml(model)
+  const html = built.sections[0].bodyHtml
+  assert.match(html, /<td colspan="2" rowspan="2"/)
+  assert.doesNotMatch(html, /colspan=&quot;/)
+  const rows = [...html.matchAll(/<tr>([\s\S]*?)<\/tr>/g)].map((m) => m[1])
+  assert.equal(rows.length, 3)
+  // Row 1: merged top-left cell spans 2x2, plus the untouched third column cell
+  assert.equal((rows[0].match(/<td/g) || []).length, 2)
+  assert.match(rows[0], /rowspan="2"/)
+  assert.match(rows[0], />C</)
+  // Row 2: the vertical-merge continuation is not emitted; only the third cell remains
+  assert.equal((rows[1].match(/<td/g) || []).length, 1)
+  assert.match(rows[1], /已确认/)
+  assert.doesNotMatch(rows[1], /rowspan/)
+  // Row 3 is unaffected and still has all three columns
+  assert.equal((rows[2].match(/<td/g) || []).length, 3)
 })

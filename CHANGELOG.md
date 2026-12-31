@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.0.2
+
+Fixes from the first manual test round.
+
+- `headless-html` renderer: fix vertically merged table cells (`w:vMerge`) being
+  shifted into the wrong column; rowspans are now computed over the whole table
+  before emitting HTML, and `colspan` is no longer emitted as a CSS style.
+- `docx_add_image` / `insert_image`: base64 data URLs are now decoded correctly
+  (`Buffer.from(..., "base64")`, whitespace stripped, MIME parameters supported,
+  extension resolved from image bytes or MIME subtype).
+- Tool errors now include the `Hint:` remediation text in the error message
+  (for example the `sofficePath` / `DOCX_SOFFICE_PATH` hint on PDF export failures),
+  since only the message is shown to the model.
+- Tests: added regression coverage for merged-cell HTML rendering, data URL image
+  insertion (core + tool) and hint text in tool errors (29 tests total).
+
 ## 0.0.1
 
 Initial implementation.

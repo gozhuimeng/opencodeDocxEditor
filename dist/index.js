@@ -3,7 +3,7 @@ import { Plugin } from "@opencode/plugin";
 
 // src/constants.js
 var PLUGIN_ID = "opencode-docx-editor";
-var PLUGIN_VERSION = "0.0.1";
+var PLUGIN_VERSION = "0.0.2";
 var NS = {
   w: "http://schemas.openxmlformats.org/wordprocessingml/2006/main",
   r: "http://schemas.openxmlformats.org/officeDocument/2006/relationships",
@@ -3018,22 +3018,39 @@ function sniffImageExt(buffer) {
   if (buffer.toString("ascii", 0, 4) === "RIFF" && buffer.toString("ascii", 8, 12) === "WEBP") return "webp";
   return null;
 }
+var SUPPORTED_IMAGE_EXTS = /* @__PURE__ */ new Set(["png", "jpeg", "gif", "bmp", "webp"]);
+function normalizeImageExt(ext) {
+  const value = String(ext || "").toLowerCase();
+  if (value === "jpg" || value === "pjpeg") return "jpeg";
+  return SUPPORTED_IMAGE_EXTS.has(value) ? value : null;
+}
 function extFromName(name) {
   const m = /\.([a-zA-Z0-9]+)$/.exec(name || "");
   if (!m) return null;
-  const ext = m[1].toLowerCase();
-  if (ext === "jpg") return "jpeg";
-  return ["png", "jpeg", "gif", "bmp", "webp"].includes(ext) ? ext : null;
+  return normalizeImageExt(m[1]);
+}
+function extFromMime(mime) {
+  const subtype = String(mime || "").toLowerCase().replace(/^image\//, "").split("+")[0];
+  return normalizeImageExt(subtype);
 }
 async function loadImage(src, baseDir) {
   const value = String(src ?? "").trim();
   if (!value) throw new DocxError("Empty image source.", { code: "EIMAGE" });
-  const dataUrl = /^data:(image\/[a-zA-Z0-9.+-]+);base64,(.+)$/s.exec(value);
-  if (dataUrl) {
+  if (/^data:/i.test(value)) {
+    const dataUrl = /^data:(image\/[a-zA-Z0-9.+-]+)(?:;[^,;]*)*;base64,([\s\S]+)$/i.exec(value);
+    if (!dataUrl) {
+      throw new DocxError('Unsupported data URL image. Use "data:image/png;base64,<base64 data>" (png, jpeg, gif, bmp or webp).', {
+        code: "EIMAGE"
+      });
+    }
     const mime = dataUrl[1].toLowerCase();
-    const buffer2 = Buffer.from(dataUrl[2], 16);
-    const ext2 = sniffImageExt(buffer2) ?? extFromName(mime.replace("image/", "").replace("jpg", "jpeg"));
-    if (!ext2) throw new DocxError(`Unsupported inline image type "${mime}".`, { code: "EIMAGE" });
+    const base64 = dataUrl[2].replace(/\s+/g, "");
+    const buffer2 = Buffer.from(base64, "base64");
+    if (!buffer2 || buffer2.length === 0) {
+      throw new DocxError(`Inline image data URL is empty or not valid base64 (${mime}).`, { code: "EIMAGE" });
+    }
+    const ext2 = sniffImageExt(buffer2) ?? extFromMime(mime);
+    if (!ext2) throw new DocxError(`Unsupported inline image type "${mime}". Supported: png, jpeg, gif, bmp, webp.`, { code: "EIMAGE" });
     return { buffer: buffer2, ext: ext2, name: `image.${ext2}` };
   }
   if (/^https?:\/\//i.test(value)) {
@@ -6041,7 +6058,7 @@ async function buildDocxHtml(model) {
     }
     const rows = childElements(tbl).filter((c) => c.tagName === "w:tr");
     const active = /* @__PURE__ */ new Map();
-    let rowsHtml = "";
+    const rowEntries = [];
     for (const tr of rows) {
       const cells = childElements(tr).filter((c) => c.tagName === "w:tc");
       const entries = [];
@@ -6069,12 +6086,15 @@ async function buildDocxHtml(model) {
         if (vMerge === "restart") for (let c = col; c < col + gridSpan; c += 1) active.set(c, entry);
         col += gridSpan;
       }
+      rowEntries.push(entries);
+    }
+    let rowsHtml = "";
+    for (const entries of rowEntries) {
       let cellsHtml = "";
       for (const entry of entries) {
         if (entry.coveredBy) continue;
         const { tc, tcPr } = entry;
         const cellCss = [];
-        if (entry.colSpan > 1) cellCss.push(`colspan="${entry.colSpan}"`);
         const spanAttr = entry.rowSpan > 1 ? ` rowspan="${entry.rowSpan}"` : "";
         const colspanAttr = entry.colSpan > 1 ? ` colspan="${entry.colSpan}"` : "";
         if (borders.top) cellCss.push(`border-top:${borders.top};`);
@@ -7175,7 +7195,23 @@ function createDocxTools({ baseDir, config } = {}) {
       };
     }
   });
-  return tools;
+  return withErrorHints(tools);
+}
+function withErrorHints(tools) {
+  return tools.map((tool) => ({
+    ...tool,
+    execute: async (input, context) => {
+      try {
+        return await tool.execute(input, context);
+      } catch (error) {
+        if (error instanceof DocxError && error.hint && !String(error.message).includes("Hint:")) {
+          throw new DocxError(`${error.message}
+Hint: ${error.hint}`, { code: error.code, cause: error });
+        }
+        throw error;
+      }
+    }
+  }));
 }
 
 // src/plugin.js

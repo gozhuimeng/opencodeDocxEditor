@@ -41,12 +41,23 @@ export function sniffImageExt(buffer) {
   return null
 }
 
+const SUPPORTED_IMAGE_EXTS = new Set(["png", "jpeg", "gif", "bmp", "webp"])
+
+function normalizeImageExt(ext) {
+  const value = String(ext || "").toLowerCase()
+  if (value === "jpg" || value === "pjpeg") return "jpeg"
+  return SUPPORTED_IMAGE_EXTS.has(value) ? value : null
+}
+
 function extFromName(name) {
   const m = /\.([a-zA-Z0-9]+)$/.exec(name || "")
   if (!m) return null
-  const ext = m[1].toLowerCase()
-  if (ext === "jpg") return "jpeg"
-  return ["png", "jpeg", "gif", "bmp", "webp"].includes(ext) ? ext : null
+  return normalizeImageExt(m[1])
+}
+
+function extFromMime(mime) {
+  const subtype = String(mime || "").toLowerCase().replace(/^image\//, "").split("+")[0]
+  return normalizeImageExt(subtype)
 }
 
 /**
@@ -56,12 +67,21 @@ function extFromName(name) {
 export async function loadImage(src, baseDir) {
   const value = String(src ?? "").trim()
   if (!value) throw new DocxError("Empty image source.", { code: "EIMAGE" })
-  const dataUrl = /^data:(image\/[a-zA-Z0-9.+-]+);base64,(.+)$/s.exec(value)
-  if (dataUrl) {
+  if (/^data:/i.test(value)) {
+    const dataUrl = /^data:(image\/[a-zA-Z0-9.+-]+)(?:;[^,;]*)*;base64,([\s\S]+)$/i.exec(value)
+    if (!dataUrl) {
+      throw new DocxError('Unsupported data URL image. Use "data:image/png;base64,<base64 data>" (png, jpeg, gif, bmp or webp).', {
+        code: "EIMAGE",
+      })
+    }
     const mime = dataUrl[1].toLowerCase()
-    const buffer = Buffer.from(dataUrl[2], 16)
-    const ext = sniffImageExt(buffer) ?? extFromName(mime.replace("image/", "").replace("jpg", "jpeg"))
-    if (!ext) throw new DocxError(`Unsupported inline image type "${mime}".`, { code: "EIMAGE" })
+    const base64 = dataUrl[2].replace(/\s+/g, "")
+    const buffer = Buffer.from(base64, "base64")
+    if (!buffer || buffer.length === 0) {
+      throw new DocxError(`Inline image data URL is empty or not valid base64 (${mime}).`, { code: "EIMAGE" })
+    }
+    const ext = sniffImageExt(buffer) ?? extFromMime(mime)
+    if (!ext) throw new DocxError(`Unsupported inline image type "${mime}". Supported: png, jpeg, gif, bmp, webp.`, { code: "EIMAGE" })
     return { buffer, ext, name: `image.${ext}` }
   }
   if (/^https?:\/\//i.test(value)) {

@@ -596,8 +596,11 @@ export async function buildDocxHtml(model) {
       colgroup = `<colgroup>${gridCols.map((w) => `<col style="width:${w ? Math.round((w / totalW) * 10000) / 100 : 0}%"/>`).join("")}</colgroup>`
     }
     const rows = childElements(tbl).filter((c) => c.tagName === "w:tr")
-    const active = new Map() // col -> entry (vertical merge in progress)
-    let rowsHtml = ""
+    // Pass 1: map each row's cells onto grid columns and accumulate vertical
+    // merge rowspans before any HTML is emitted (a restart cell is rendered in
+    // an earlier row than the continuation cells that increase its rowSpan).
+    const active = new Map() // grid column -> entry (vertical merge in progress)
+    const rowEntries = []
     for (const tr of rows) {
       const cells = childElements(tr).filter((c) => c.tagName === "w:tc")
       const entries = []
@@ -625,12 +628,16 @@ export async function buildDocxHtml(model) {
         if (vMerge === "restart") for (let c = col; c < col + gridSpan; c += 1) active.set(c, entry)
         col += gridSpan
       }
+      rowEntries.push(entries)
+    }
+    // Pass 2: emit HTML using the final rowspan/colspan values.
+    let rowsHtml = ""
+    for (const entries of rowEntries) {
       let cellsHtml = ""
       for (const entry of entries) {
         if (entry.coveredBy) continue
         const { tc, tcPr } = entry
         const cellCss = []
-        if (entry.colSpan > 1) cellCss.push(`colspan="${entry.colSpan}"`)
         const spanAttr = entry.rowSpan > 1 ? ` rowspan="${entry.rowSpan}"` : ""
         const colspanAttr = entry.colSpan > 1 ? ` colspan="${entry.colSpan}"` : ""
         if (borders.top) cellCss.push(`border-top:${borders.top};`)

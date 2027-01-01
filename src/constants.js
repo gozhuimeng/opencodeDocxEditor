@@ -1,5 +1,5 @@
 export const PLUGIN_ID = "opencode-docx-editor"
-export const PLUGIN_VERSION = "0.1.0"
+export const PLUGIN_VERSION = "0.1.1"
 
 export const NS = {
   w: "http://schemas.openxmlformats.org/wordprocessingml/2006/main",
@@ -132,6 +132,11 @@ export const ORDER = {
   lvl: [
     "start", "numFmt", "lvlRestart", "pStyle", "isLgl", "suff", "lvlText", "lvlPicBulletId",
     "legacy", "lvlJc", "pPr", "rPr",
+  ],
+  style: [
+    "name", "aliases", "basedOn", "next", "link", "autoRedefine", "hidden", "uiPriority",
+    "semiHidden", "unhideWhenUsed", "qFormat", "locked", "personal", "personalCompose",
+    "personalReply", "rsid", "pPr", "rPr", "tblPr", "trPr", "tcPr", "tblStylePr",
   ],
 }
 

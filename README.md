@@ -89,7 +89,7 @@ docx_create → docx_append_markdown / docx_edit / docx_add_table / docx_add_ima
 | 工具 | 作用 |
 |---|---|
 | `docx_create` | 新建空白 `.docx`（内置 Heading1-6、Title、Subtitle、Quote、ListParagraph、TableGrid、FootnoteText、Header/Footer、TOC1-3 等样式），可设纸张/方向/页边距；已存在时需 `overwrite: true`（旧文件备份为 `.bak`）。 |
-| `docx_read` | 读取文档：按 **1 起始的块序号** 列出段落/表格（`[1] H1: …`、`[2] P: …`、`[3] TABLE 3x3`），以及节（纸张、边距、方向）、页眉页脚、批注、脚注、元数据。`detail: "runs"` 显示 run 级格式，`"outline"` 只看标题和表格；`from`/`to` 限定块范围。`.doc` 只返回提取的纯文本。 |
+| `docx_read` | 读取文档：按 **1 起始的块序号** 列出段落/表格（`[1] H1: …`、`[2] P: …`、`[3] TABLE 3x3`），分节符段落标注为 `[section break: nextPage]` 等，以及节（纸张、边距、方向、分节符类型、页码起始/格式）、页眉页脚、批注、脚注、元数据。`detail: "runs"` 显示 run 级格式，`"outline"` 只看标题和表格；`from`/`to` 限定块范围；`include: ["styles"]` 列出段落/字符样式的显式属性（字号、粗斜体、颜色、字体、大纲级别、间距、缩进、basedOn/link）。`.doc` 只返回提取的纯文本。 |
 | `docx_edit` | 批量保真编辑（见下方操作列表），顺序执行、全有或全无；失败时不写入文件。 |
 | `docx_rewrite` | 重写模式：按 markdown 重新排版生成正文；默认复用原文档最后一节的页面设置，不保留页眉页脚/批注/脚注/自定义样式；默认覆盖原文件并备份，或用 `outputPath` 另存。 |
 | `docx_append_markdown` | 快捷方式：在末尾（或指定块序号前）插入 markdown 片段。 |
@@ -120,12 +120,13 @@ docx_create → docx_append_markdown / docx_edit / docx_add_table / docx_add_ima
 |---|---|
 | `insert_markdown` | `{index?, markdown, style?}` |
 | `insert_heading` | `{index?, level 1-6, text}`（text 支持行内 markdown） |
-| `insert_paragraph` | `{index?, text \| markdown \| runs, style?, align?, spacing?, indent?, bold?, italic?, underline?, strike?, color?, size?, font?, highlight?, bullet?, numbered?}` |
-| `update_paragraph` | `{index, text \| markdown \| runs?, style?, align?, spacing?, indent?, pageBreakBefore?, keepNext?, borderBottom?, shading?}` |
+| `insert_paragraph` | `{index?, text \| markdown \| runs, style?, align?, spacing?, indent?, outlineLevel? 0-8, bold?, italic?, underline?, strike?, color?, size?, font?, highlight?, bullet?, numbered?}` |
+| `update_paragraph` | `{index, text \| markdown \| runs?, style?, align?, spacing?, indent?, outlineLevel?, pageBreakBefore?, keepNext?, keepLines?, borderBottom?, shading?, clearDirectFormatting?, clearRunFormatting?, keepParagraphProps?, keepRunProps?}`（支持 `null` 删除属性/元素，如 `indent: null`、`indent: {firstLine: null}`） |
 | `delete_block` | `{index, count?}` |
 | `replace_text` | `{find \| regex, replace, matchCase? true, all? true, index?, occurrence?, trackChanges?, author?}`（regex 替换支持 `$1..$9`） |
 | `format_text` | `{index?, find \| regex?, occurrence?, all?, formatting:{bold?,italic?,underline?,strike?,color?,size?,font?,highlight?,superscript?,subscript?,clear?}}`（省略 find/regex 作用于整段；布尔 `false` 显式取消格式） |
-| `set_paragraph_style` | `{index, style?, align?, spacing?, indent?, pageBreakBefore?, keepNext?, keepLines?, borderBottom? \| null, shading? \| null}` |
+| `set_paragraph_style` | `{index, style?, align?, spacing?, indent?, outlineLevel?, pageBreakBefore?, keepNext?, keepLines?, borderBottom? \| null, shading? \| null, clearDirectFormatting?, clearRunFormatting?, keepParagraphProps?, keepRunProps?}`（`clearDirectFormatting: true` 先清除直接 paragraph 属性（保留 `pStyle`/`sectPr`）与 run 级直接格式（默认保留 `rStyle`），再套用本次传入的样式/属性；也可传数组如 `["indent","spacing","bold"]` 只清指定项） |
+| `update_style` | `{styleId? \| name?, type?, name?, basedOn?, next?, link?, uiPriority?, qFormat?, customStyle?, builtIn?, default?, outlineLevel?, paragraph?:{align, spacing, indent, keepNext, keepLines, pageBreakBefore, borderBottom, shading, outlineLevel}, run?:{bold, italic, underline, strike, color, size/fontSize, font, highlight, superscript, subscript, vertAlign, shading, style}, removeParagraphProps?, removeRunProps?, updateLinkedStyle?}`（upsert：按 `styleId` 或 `name`（不区分大小写，可匹配本地化内置样式如 `styleId="2", name="heading 2"`）查找，不存在则创建；增量更新保留未传入属性；同步更新链接字符样式如“标题 2 Char”） |
 | `insert_table` | `{index?, rows: string[][], header? true, style?, columnWidths?, alignments?, align?}` |
 | `update_table_cell` | `{index (表格块), row (1 起始), col (1 起始), markdown \| text}` |
 | `add_table_row` | `{index, values: string[], position?}`（position 为插入到该行之前；默认追加） |
@@ -133,10 +134,12 @@ docx_create → docx_append_markdown / docx_edit / docx_add_table / docx_add_ima
 | `merge_table_cells` | `{index, row, col, rowSpan?, colSpan?}`（被合并单元格的内容追加到左上角单元格） |
 | `insert_image` | `{index?, image, width?, height?, align?, alt?}` |
 | `insert_page_break` | `{index?}` |
-| `insert_section` | `{index, type? nextPage\|continuous\|evenPage\|oddPage, page?:{size?, orientation?, margins?}}`（从该块开始新节；page 设置作用于新节） |
+| `remove_page_breaks` | `{index, scope? "all"\|"start"}`（删除段落内 run 级分页符；`start` 只删段首可见文本之前的分页符；清理变空的 run，保留段落） |
+| `insert_section` | `{index, type? nextPage\|continuous\|evenPage\|oddPage, page?:{size?, orientation?, margins?}, pageNumberStart?, pageNumberFormat?, inheritPageNumbering? false}`（从该块开始新节；page 设置作用于新节；新节默认不继承旧节页码起始/格式，`inheritPageNumbering: true` 可保留） |
 | `set_page_setup` | `{section? "all"\|"last"\|n, size?, orientation?, margins?}`（默认 all） |
+| `set_page_numbering` | `{section? "all"\|"last"\|n, start? 0-32767 \| null, format? decimal\|lowerRoman\|upperRoman\|lowerLetter\|upperLetter\|chineseCounting\|chineseCountingThousand\|… \| null, clear? true}`（写入所选节的 `w:pgNumType`；`null` 删除对应属性；`clear: true` 删除整个页码设置） |
 | `set_header` / `set_footer` | `{content, type? default\|first\|even, section? "all"\|"last"\|n}`（content 支持 markdown 与 `{{page}}`、`{{pages}}`；空字符串生成空白页眉/页脚） |
-| `insert_toc` | `{index?, minLevel? 1, maxLevel? 3, placeholder?}`（同时开启打开时更新域） |
+| `insert_toc` | `{index?, minLevel? 1, maxLevel? 3, placeholder?, requireHeadings? false}`（同时开启打开时更新域；返回 `headingCounts`/`headingsInRange`，目标级别无标题时仍插入但带 `warning`，`requireHeadings: true` 时报错） |
 | `add_bookmark` | `{index, name, find? \| regex?}`（包裹匹配文本或整段） |
 | `add_comment` | `{index, find? \| regex?, comment, author?, initials?}` |
 | `add_footnote` | `{index, find? \| regex?, footnote}`（引用放在匹配文本之后或段末） |
@@ -189,7 +192,7 @@ docx_create → docx_append_markdown / docx_edit / docx_add_table / docx_add_ima
 
 ```bash
 npm install
-npm test        # node --test test/  （32 项：核心 / 工具 / 渲染）
+npm test        # node --test test/  （37 项：核心 / 工具 / 渲染）
 npm run build   # esbuild 打包 src/plugin.js → dist/index.js（外部依赖不打包）
 npm pack        # 生成 npm 发布包（prepack 会自动 build）
 ```

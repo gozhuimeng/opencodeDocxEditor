@@ -7,6 +7,21 @@ import { makeParagraph, makeRun, parseXmlFragment } from "./builder.js"
 import { el, ensureChild, firstChild, createXmlDocument, attr, insertOrdered, descendants, COMMON_XMLNS } from "../xml.js"
 import { setEvenAndOddHeaders, setUpdateFields } from "./parts.js"
 
+/** Ensure the styles part exists and return { part, doc }. */
+export function ensureStylesPart(pkg) {
+  const existingRel = pkg.findRelSync("word/document.xml", (r) => r.type === REL.styles)
+  let part = "word/styles.xml"
+  if (existingRel) {
+    const resolved = pkg.resolveRelTarget("word/document.xml", existingRel)
+    if (resolved) part = resolved
+  }
+  if (pkg.has(part)) return { part, doc: pkg.xml(part) }
+  const doc = pkg.ensureXml(part, "w:styles", COMMON_XMLNS)
+  if (!existingRel) pkg.addRelSync("word/document.xml", { type: REL.styles, target: part.replace(/^word\//, "") })
+  pkg.ensureOverride(`/${part}`, CT.styles)
+  return { part, doc }
+}
+
 /** Ensure word/comments.xml exists and return { part, doc }. */
 export function ensureCommentsPart(pkg) {
   const existingRel = pkg.findRelSync("word/document.xml", (r) => r.type === REL.comments)

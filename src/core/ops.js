@@ -3,12 +3,14 @@ import { DocxError } from "../errors.js"
 import { createDefaultSectPr, BLOCK_TAGS } from "./document.js"
 import { parseInline, parseMarkdown } from "./markdown.js"
 import {
+  applyPageNumberingToSectPr,
   applyPageSetupToSectPr,
   cmToTwips,
   getContentHeightTwips,
   getContentWidthTwips,
   parseLengthToCm,
   parseLengthToTwips,
+  readPageSetup,
 } from "./page.js"
 import { allocateListNum } from "./ooxml/numbering.js"
 import { setUpdateFields } from "./ooxml/parts.js"
@@ -31,9 +33,12 @@ import { latexToOmmlXml } from "./ooxml/formula.js"
 import {
   ensureCommentsPart,
   ensureFootnotesPart,
+  ensureStylesPart,
   setHeaderFooter,
   setWatermark,
 } from "./ooxml/extras.js"
+import { headingLevelOf } from "./read.js"
+import { readStyles } from "./textmap.js"
 import {
   collectTextRuns,
   findMatchRanges,
@@ -163,9 +168,10 @@ function paragraphPropOptions(op) {
   if (op.align !== undefined) props.align = op.align
   if (op.spacing !== undefined) props.spacing = op.spacing
   if (op.indent !== undefined) props.indent = op.indent
-  if (op.pageBreakBefore !== undefined) props.pageBreakBefore = Boolean(op.pageBreakBefore)
-  if (op.keepNext !== undefined) props.keepNext = Boolean(op.keepNext)
-  if (op.keepLines !== undefined) props.keepLines = Boolean(op.keepLines)
+  if (op.outlineLevel !== undefined) props.outlineLevel = op.outlineLevel
+  if (op.pageBreakBefore !== undefined) props.pageBreakBefore = op.pageBreakBefore === null ? null : Boolean(op.pageBreakBefore)
+  if (op.keepNext !== undefined) props.keepNext = op.keepNext === null ? null : Boolean(op.keepNext)
+  if (op.keepLines !== undefined) props.keepLines = op.keepLines === null ? null : Boolean(op.keepLines)
   if (op.borderBottom !== undefined) props.borderBottom = op.borderBottom
   if (op.shading !== undefined) props.shading = op.shading
   return props
@@ -182,6 +188,229 @@ function applyParagraphPropRemovals(doc, pPr, op) {
     const shd = firstChild(pPr, "w:shd")
     if (shd) pPr.removeChild(shd)
   }
+}
+
+const PARAGRAPH_PROP_ALIASES = {
+  indent: ["w:ind"],
+  spacing: ["w:spacing"],
+  jc: ["w:jc"],
+  align: ["w:jc"],
+  alignment: ["w:jc"],
+  keepnext: ["w:keepNext"],
+  keeplines: ["w:keepLines"],
+  pagebreakbefore: ["w:pageBreakBefore"],
+  numpr: ["w:numPr"],
+  list: ["w:numPr"],
+  borderbottom: ["w:pBdr"],
+  borders: ["w:pBdr"],
+  pbdr: ["w:pBdr"],
+  shading: ["w:shd"],
+  shd: ["w:shd"],
+  outlinelevel: ["w:outlineLvl"],
+  outlinelvl: ["w:outlineLvl"],
+  tabs: ["w:tabs"],
+  widowcontrol: ["w:widowControl"],
+  contextualspacing: ["w:contextualSpacing"],
+  suppresslinenumbers: ["w:suppressLineNumbers"],
+  suppressautohyphens: ["w:suppressAutoHyphens"],
+  kinsoku: ["w:kinsoku"],
+  wordwrap: ["w:wordWrap"],
+  overflowpunct: ["w:overflowPunct"],
+  toplinepunct: ["w:topLinePunct"],
+  autospacede: ["w:autoSpaceDE"],
+  autospacedn: ["w:autoSpaceDN"],
+  bidi: ["w:bidi"],
+  adjustrightind: ["w:adjustRightInd"],
+  snaptogrid: ["w:snapToGrid"],
+  framepr: ["w:framePr"],
+  frame: ["w:framePr"],
+  textdirection: ["w:textDirection"],
+  textalignment: ["w:textAlignment"],
+  mirrorindents: ["w:mirrorIndents"],
+}
+
+const RUN_PROP_ALIASES = {
+  bold: ["w:b", "w:bCs"],
+  b: ["w:b", "w:bCs"],
+  italic: ["w:i", "w:iCs"],
+  i: ["w:i", "w:iCs"],
+  underline: ["w:u"],
+  u: ["w:u"],
+  strike: ["w:strike"],
+  strikethrough: ["w:strike"],
+  dstrike: ["w:dstrike"],
+  color: ["w:color"],
+  size: ["w:sz", "w:szCs"],
+  fontsize: ["w:sz", "w:szCs"],
+  sz: ["w:sz", "w:szCs"],
+  font: ["w:rFonts"],
+  rfonts: ["w:rFonts"],
+  rfont: ["w:rFonts"],
+  highlight: ["w:highlight"],
+  superscript: ["w:vertAlign"],
+  subscript: ["w:vertAlign"],
+  vertalign: ["w:vertAlign"],
+  shading: ["w:shd"],
+  fill: ["w:shd"],
+  shd: ["w:shd"],
+  style: ["w:rStyle"],
+  rstyle: ["w:rStyle"],
+  caps: ["w:caps"],
+  smallcaps: ["w:smallCaps"],
+  outline: ["w:outline"],
+  shadow: ["w:shadow"],
+  emboss: ["w:emboss"],
+  imprint: ["w:imprint"],
+  noproof: ["w:noProof"],
+  vanish: ["w:vanish"],
+  webhidden: ["w:webHidden"],
+  spacing: ["w:spacing"],
+  kern: ["w:kern"],
+  position: ["w:position"],
+  rtl: ["w:rtl"],
+  cs: ["w:cs"],
+  em: ["w:em"],
+  lang: ["w:lang"],
+  effect: ["w:effect"],
+  bdr: ["w:bdr"],
+  fittext: ["w:fitText"],
+  eastasianlayout: ["w:eastAsianLayout"],
+}
+
+function lookupPropAliases(map, name) {
+  const raw = String(name ?? "").trim()
+  if (!raw) return null
+  if (raw.startsWith("w:")) return [raw]
+  return map[raw.toLowerCase()] ?? null
+}
+
+function resolvePropTags(map, name, kind) {
+  const tags = lookupPropAliases(map, name)
+  if (!tags) {
+    const examples =
+      kind === "paragraph"
+        ? "indent, spacing, align, keepNext, keepLines, pageBreakBefore, numPr, borderBottom, shading, outlineLevel"
+        : "bold, italic, underline, strike, color, size, font, highlight, superscript, subscript, style"
+    throw new DocxError(`Unknown ${kind} property "${name}". Examples: ${examples}.`, { code: "EARGS" })
+  }
+  return tags
+}
+
+function asNameList(value) {
+  if (value === undefined || value === null) return []
+  return Array.isArray(value) ? value : [value]
+}
+
+function resolveClearFormattingSpec(op) {
+  const mode = op.clearDirectFormatting
+  if (mode === undefined || mode === null || mode === false) return null
+  if (mode === true) {
+    const keepPara = new Set(["w:pStyle", "w:sectPr"])
+    for (const name of asNameList(op.keepParagraphProps)) {
+      for (const tag of resolvePropTags(PARAGRAPH_PROP_ALIASES, name, "paragraph")) keepPara.add(tag)
+    }
+    const keepRun = new Set(["w:rStyle"])
+    for (const name of asNameList(op.keepRunProps)) {
+      for (const tag of resolvePropTags(RUN_PROP_ALIASES, name, "run")) keepRun.add(tag)
+    }
+    const clearRun = op.clearRunFormatting !== false
+    return { allParagraph: true, allRun: clearRun, keepPara, keepRun, paraTags: [], runTags: [] }
+  }
+  if (Array.isArray(mode)) {
+    const paraTags = new Set()
+    const runTags = new Set()
+    for (const name of mode) {
+      const p = lookupPropAliases(PARAGRAPH_PROP_ALIASES, name)
+      const r = lookupPropAliases(RUN_PROP_ALIASES, name)
+      if (!p && !r) {
+        throw new DocxError(
+          `Unknown property "${name}" in clearDirectFormatting. Use paragraph properties (indent, spacing, align, keepNext, ...) or run properties (bold, italic, color, size, font, ...).`,
+          { code: "EARGS" },
+        )
+      }
+      if (p) for (const tag of p) paraTags.add(tag)
+      if (r) for (const tag of r) runTags.add(tag)
+    }
+    return { allParagraph: false, allRun: false, keepPara: new Set(), keepRun: new Set(), paraTags: [...paraTags], runTags: [...runTags] }
+  }
+  throw new DocxError('clearDirectFormatting must be true, false or an array of property names (e.g. ["indent","spacing","bold"]).', {
+    code: "EARGS",
+  })
+}
+
+function collectParagraphRuns(p) {
+  const runs = []
+  const visit = (node) => {
+    for (const child of childElements(node)) {
+      if (child.tagName === "w:r") runs.push(child)
+      else if (
+        child.tagName === "w:p" ||
+        child.tagName === "w:pPr" ||
+        child.tagName === "w:rPr" ||
+        child.tagName === "w:del" ||
+        child.tagName === "w:moveFrom"
+      ) {
+        continue
+      } else {
+        visit(child)
+      }
+    }
+  }
+  visit(p)
+  return runs
+}
+
+function applyClearDirectFormatting(doc, p, op) {
+  const spec = resolveClearFormattingSpec(op)
+  if (!spec) return null
+  const cleared = { paragraphProps: [], runs: 0 }
+  const pPr = firstChild(p, "w:pPr")
+  if (pPr) {
+    const removed = new Set()
+    if (spec.allParagraph) {
+      for (const child of childElements(pPr)) {
+        if (spec.keepPara.has(child.tagName)) continue
+        removed.add(child.tagName.replace(/^w:/, ""))
+        pPr.removeChild(child)
+      }
+    } else {
+      for (const tag of spec.paraTags) {
+        for (const child of childElements(pPr).filter((c) => c.tagName === tag)) {
+          removed.add(tag.replace(/^w:/, ""))
+          pPr.removeChild(child)
+        }
+      }
+    }
+    if (removed.size) cleared.paragraphProps = [...removed]
+    if ((pPr.attributes?.length ?? 0) === 0 && childElements(pPr).length === 0) p.removeChild(pPr)
+  }
+  if (spec.allRun || spec.runTags.length) {
+    let touched = 0
+    for (const run of collectParagraphRuns(p)) {
+      const rPr = firstChild(run, "w:rPr")
+      if (!rPr) continue
+      let removedAny = false
+      if (spec.allRun) {
+        for (const child of childElements(rPr)) {
+          if (spec.keepRun.has(child.tagName)) continue
+          rPr.removeChild(child)
+          removedAny = true
+        }
+      } else {
+        for (const tag of spec.runTags) {
+          for (const child of childElements(rPr).filter((c) => c.tagName === tag)) {
+            rPr.removeChild(child)
+            removedAny = true
+          }
+        }
+      }
+      if (!removedAny) continue
+      touched += 1
+      if ((rPr.attributes?.length ?? 0) === 0 && childElements(rPr).length === 0) run.removeChild(rPr)
+    }
+    cleared.runs = touched
+  }
+  return cleared
 }
 
 async function inlineContentToRuns(op, ctx, baseFmt) {
@@ -315,7 +544,7 @@ async function opInsertParagraph(model, op, env) {
   const baseFmt = pickRunFormat(op)
   let runs = await inlineContentToRuns(op, ctx, baseFmt)
   if (runs === null) runs = []
-  const props = { style: op.style, align: op.align, spacing: op.spacing, indent: op.indent }
+  const props = { style: op.style, align: op.align, spacing: op.spacing, indent: op.indent, outlineLevel: op.outlineLevel }
   if (op.bullet === true) {
     if (!props.style) props.style = "ListParagraph"
     props.numPr = { numId: allocateListNum(model.pkg, { ordered: false }), level: Number(op.level ?? 0) }
@@ -332,6 +561,8 @@ async function opUpdateParagraph(model, op, env) {
   const doc = model.doc
   const ctx = blockContext(model, env.baseDir)
   const baseFmt = pickRunFormat(op)
+  // Clear existing direct formatting before applying new content/properties from this op.
+  const cleared = applyClearDirectFormatting(doc, p, op)
   const hasContent = op.text !== undefined || op.markdown !== undefined || Array.isArray(op.runs)
   if (hasContent) {
     const runs = (await inlineContentToRuns(op, ctx, baseFmt)) ?? []
@@ -348,7 +579,7 @@ async function opUpdateParagraph(model, op, env) {
     if (borderBottom) applyParagraphProps(doc, pPr, { borderBottom })
     applyParagraphPropRemovals(doc, pPr, op)
   }
-  return { index: op.index }
+  return cleared ? { index: op.index, cleared } : { index: op.index }
 }
 
 async function opDeleteBlock(model, op) {
@@ -440,15 +671,330 @@ async function opFormatText(model, op, env) {
   return { paragraphsTouched: touched, message: touched === 0 ? "No matching text found; nothing changed." : undefined }
 }
 
+const STYLE_TYPES = new Set(["paragraph", "character", "table", "numbering"])
+const STYLE_PARA_KEY_MAP = {
+  align: "align",
+  alignment: "align",
+  jc: "align",
+  spacing: "spacing",
+  indent: "indent",
+  keepNext: "keepNext",
+  keepLines: "keepLines",
+  pageBreakBefore: "pageBreakBefore",
+  borderBottom: "borderBottom",
+  shading: "shading",
+  outlineLevel: "outlineLevel",
+  outlineLvl: "outlineLevel",
+}
+const STYLE_RUN_KEY_MAP = {
+  bold: "bold",
+  italic: "italic",
+  underline: "underline",
+  strike: "strike",
+  color: "color",
+  size: "size",
+  fontSize: "size",
+  font: "font",
+  highlight: "highlight",
+  superscript: "superscript",
+  subscript: "subscript",
+  vertAlign: "vertAlign",
+  shading: "shading",
+  style: "style",
+}
+
+function validateStyleId(value, label = "styleId") {
+  const id = String(value ?? "").trim()
+  if (!/^[A-Za-z0-9_\u4e00-\u9fff-]{1,120}$/.test(id)) {
+    throw new DocxError(`Invalid ${label} "${value}". Use 1-120 characters: letters, digits, underscore, hyphen or CJK, without spaces.`, {
+      code: "EARGS",
+    })
+  }
+  return id
+}
+
+function styleElements(doc) {
+  return childElements(doc.documentElement).filter((c) => c.tagName === "w:style")
+}
+
+function styleNameOf(styleEl) {
+  const nameEl = firstChild(styleEl, "w:name")
+  return nameEl ? attr(nameEl, "w:val") : null
+}
+
+function ensureStyleChild(doc, styleEl, qname) {
+  const existing = firstChild(styleEl, qname)
+  if (existing) return existing
+  return insertOrdered(styleEl, doc.createElement(qname), ORDER.style)
+}
+
+function removeStyleChild(styleEl, qname) {
+  const node = firstChild(styleEl, qname)
+  if (node) styleEl.removeChild(node)
+}
+
+function cleanupEmptyProp(styleEl, propEl) {
+  if (!propEl) return
+  if ((propEl.attributes?.length ?? 0) === 0 && childElements(propEl).length === 0) styleEl.removeChild(propEl)
+}
+
+function removeStylePropTags(propEl, tags) {
+  if (!propEl) return []
+  const removed = []
+  for (const tag of tags) {
+    for (const child of childElements(propEl).filter((c) => c.tagName === tag)) {
+      removed.push(tag.replace(/^w:/, ""))
+      propEl.removeChild(child)
+    }
+  }
+  return removed
+}
+
+async function opUpdateStyle(model, op) {
+  const pkg = model.pkg
+  const { doc: stylesDoc } = ensureStylesPart(pkg)
+  const root = stylesDoc.documentElement
+  const requestedType = op.type !== undefined && op.type !== null ? String(op.type) : null
+  if (requestedType !== null && !STYLE_TYPES.has(requestedType)) {
+    throw new DocxError(`Invalid style type "${requestedType}". Use paragraph, character, table or numbering.`, { code: "EARGS" })
+  }
+  const createType = requestedType ?? "paragraph"
+  const wantIdRaw = op.styleId !== undefined && op.styleId !== null ? String(op.styleId).trim() : ""
+  const wantName = op.name !== undefined && op.name !== null ? String(op.name).trim() : ""
+  let target = wantIdRaw ? styleElements(stylesDoc).find((el) => attr(el, "w:styleId") === wantIdRaw) ?? null : null
+  if (!target && wantName) {
+    const matches = styleElements(stylesDoc).filter((el) => {
+      const n = styleNameOf(el)
+      return n && n.toLowerCase() === wantName.toLowerCase()
+    })
+    const preferred = requestedType ? matches.find((el) => (attr(el, "w:type") || "paragraph") === requestedType) : null
+    target = preferred ?? matches.find((el) => (attr(el, "w:type") || "paragraph") === "paragraph") ?? matches[0] ?? null
+  }
+  const created = !target
+  if (created) {
+    if (!wantIdRaw) {
+      throw new DocxError(
+        "update_style requires styleId when creating a new style (no existing style was found by styleId or name).",
+        { code: "EARGS" },
+      )
+    }
+    const id = validateStyleId(wantIdRaw)
+    target = stylesDoc.createElement("w:style")
+    target.setAttribute("w:type", createType)
+    target.setAttribute("w:styleId", id)
+    root.appendChild(target)
+  }
+  const styleId = attr(target, "w:styleId")
+  if (!created && requestedType !== null) target.setAttribute("w:type", requestedType)
+
+  const updated = []
+  // Name (required for a usable style; default to styleId on creation).
+  if (op.name !== undefined || created) {
+    const nameValue = op.name === null ? styleId : wantName || styleId
+    ensureStyleChild(stylesDoc, target, "w:name").setAttribute("w:val", nameValue)
+    updated.push("name")
+  }
+
+  // Style-level references and flags.
+  const previousLinkEl = firstChild(target, "w:link")
+  const previousLinkId = previousLinkEl ? attr(previousLinkEl, "w:val") : null
+  const setStyleRef = (qname, value, key) => {
+    if (value === undefined) return
+    if (value === null) removeStyleChild(target, qname)
+    else ensureStyleChild(stylesDoc, target, qname).setAttribute("w:val", String(value))
+    updated.push(key)
+  }
+  setStyleRef("w:basedOn", op.basedOn, "basedOn")
+  setStyleRef("w:next", op.next, "next")
+  setStyleRef("w:link", op.link, "link")
+  if (op.basedOn === undefined && created) {
+    const defaultBase = createType === "paragraph" ? "Normal" : createType === "character" ? "DefaultParagraphFont" : null
+    if (defaultBase && styleElements(stylesDoc).some((el) => attr(el, "w:styleId") === defaultBase)) {
+      ensureStyleChild(stylesDoc, target, "w:basedOn").setAttribute("w:val", defaultBase)
+    }
+  }
+  if (op.uiPriority !== undefined) {
+    if (op.uiPriority === null) removeStyleChild(target, "w:uiPriority")
+    else {
+      const n = Number(op.uiPriority)
+      if (!Number.isFinite(n)) throw new DocxError(`Invalid uiPriority "${op.uiPriority}".`, { code: "EARGS" })
+      ensureStyleChild(stylesDoc, target, "w:uiPriority").setAttribute("w:val", String(Math.round(n)))
+    }
+    updated.push("uiPriority")
+  }
+  if (op.qFormat !== undefined || (created && op.qFormat === undefined)) {
+    const on = op.qFormat === undefined ? true : Boolean(op.qFormat)
+    if (on) ensureStyleChild(stylesDoc, target, "w:qFormat")
+    else removeStyleChild(target, "w:qFormat")
+    updated.push("qFormat")
+  }
+  if (op.customStyle !== undefined || op.builtIn !== undefined) {
+    let custom = op.customStyle === undefined ? null : Boolean(op.customStyle)
+    if (custom === null && op.builtIn !== undefined) custom = !op.builtIn
+    if (custom) ensureStyleChild(stylesDoc, target, "w:customStyle")
+    else removeStyleChild(target, "w:customStyle")
+    updated.push("customStyle")
+  }
+  if (op.default !== undefined) {
+    if (op.default) target.setAttribute("w:default", "1")
+    else target.removeAttribute("w:default")
+    updated.push("default")
+  }
+
+  // Paragraph properties.
+  const paraOpts = {}
+  if (op.paragraph !== undefined && op.paragraph !== null) {
+    if (typeof op.paragraph !== "object" || Array.isArray(op.paragraph)) {
+      throw new DocxError("update_style paragraph must be an object of paragraph properties.", { code: "EARGS" })
+    }
+    for (const [key, value] of Object.entries(op.paragraph)) {
+      const mapped = STYLE_PARA_KEY_MAP[key]
+      if (!mapped) {
+        throw new DocxError(
+          `Unknown update_style paragraph property "${key}". Supported: ${Object.keys(STYLE_PARA_KEY_MAP).join(", ")}.`,
+          { code: "EARGS" },
+        )
+      }
+      if (value !== undefined) paraOpts[mapped] = value
+    }
+  }
+  if (op.outlineLevel !== undefined && paraOpts.outlineLevel === undefined) paraOpts.outlineLevel = op.outlineLevel
+  let pPr = firstChild(target, "w:pPr")
+  if (Object.keys(paraOpts).length > 0) {
+    if (!pPr) pPr = insertOrdered(target, stylesDoc.createElement("w:pPr"), ORDER.style)
+    applyParagraphProps(stylesDoc, pPr, paraOpts)
+    updated.push("paragraph")
+  }
+  if (op.removeParagraphProps !== undefined) {
+    const tags = []
+    for (const name of asNameList(op.removeParagraphProps)) {
+      for (const tag of resolvePropTags(PARAGRAPH_PROP_ALIASES, name, "paragraph")) tags.push(tag)
+    }
+    if (tags.length) {
+      if (!pPr) pPr = firstChild(target, "w:pPr")
+      const removed = removeStylePropTags(pPr, tags)
+      if (removed.length) updated.push("removeParagraphProps")
+      cleanupEmptyProp(target, pPr)
+    }
+  }
+  cleanupEmptyProp(target, pPr)
+
+  // Character properties.
+  const runFmt = {}
+  if (op.run !== undefined && op.run !== null) {
+    if (typeof op.run !== "object" || Array.isArray(op.run)) {
+      throw new DocxError("update_style run must be an object of character properties.", { code: "EARGS" })
+    }
+    for (const [key, value] of Object.entries(op.run)) {
+      const mapped = STYLE_RUN_KEY_MAP[key]
+      if (!mapped) {
+        throw new DocxError(`Unknown update_style run property "${key}". Supported: ${Object.keys(STYLE_RUN_KEY_MAP).join(", ")}.`, {
+          code: "EARGS",
+        })
+      }
+      if (value !== undefined) runFmt[mapped] = value
+    }
+  }
+  let rPr = firstChild(target, "w:rPr")
+  const hasRunFmt = Object.keys(runFmt).length > 0
+  if (hasRunFmt) {
+    if (!rPr) rPr = insertOrdered(target, stylesDoc.createElement("w:rPr"), ORDER.style)
+    applyRunFormat(stylesDoc, rPr, runFmt)
+    updated.push("run")
+  }
+  let runRemoved = []
+  if (op.removeRunProps !== undefined) {
+    const tags = []
+    for (const name of asNameList(op.removeRunProps)) {
+      for (const tag of resolvePropTags(RUN_PROP_ALIASES, name, "run")) tags.push(tag)
+    }
+    if (tags.length) {
+      if (!rPr) rPr = firstChild(target, "w:rPr")
+      runRemoved = removeStylePropTags(rPr, tags)
+      if (runRemoved.length) updated.push("removeRunProps")
+      cleanupEmptyProp(target, rPr)
+    }
+  }
+  cleanupEmptyProp(target, rPr)
+
+  // Synchronise the linked character style (e.g. "Heading 1 Char" / "标题 2 Char").
+  let linkId = null
+  if (op.link === null) linkId = null
+  else if (op.link !== undefined) linkId = String(op.link)
+  else {
+    const linkEl = firstChild(target, "w:link")
+    linkId = linkEl ? attr(linkEl, "w:val") : null
+  }
+  let linkedStyle
+  const hasRunChanges = hasRunFmt || runRemoved.length > 0
+  if (linkId && linkId !== styleId && op.updateLinkedStyle !== false) {
+    let linked = styleElements(stylesDoc).find((el) => attr(el, "w:styleId") === linkId) ?? null
+    let linkedCreated = false
+    if (!linked && (op.link !== undefined || hasRunChanges)) {
+      const id = validateStyleId(linkId, "link")
+      linked = stylesDoc.createElement("w:style")
+      linked.setAttribute("w:type", "character")
+      linked.setAttribute("w:styleId", id)
+      const baseName = styleNameOf(target) || styleId
+      const nameEl = insertOrdered(linked, stylesDoc.createElement("w:name"), ORDER.style)
+      nameEl.setAttribute("w:val", `${baseName} Char`)
+      if (styleElements(stylesDoc).some((el) => attr(el, "w:styleId") === "DefaultParagraphFont")) {
+        const baseEl = insertOrdered(linked, stylesDoc.createElement("w:basedOn"), ORDER.style)
+        baseEl.setAttribute("w:val", "DefaultParagraphFont")
+      }
+      const backEl = insertOrdered(linked, stylesDoc.createElement("w:link"), ORDER.style)
+      backEl.setAttribute("w:val", styleId)
+      root.appendChild(linked)
+      linkedCreated = true
+    }
+    if (linked) {
+      const backEl = ensureStyleChild(stylesDoc, linked, "w:link")
+      backEl.setAttribute("w:val", styleId)
+      const linkedUpdated = []
+      if (hasRunChanges) {
+        let lrPr = firstChild(linked, "w:rPr")
+        if (hasRunFmt) {
+          if (!lrPr) lrPr = insertOrdered(linked, stylesDoc.createElement("w:rPr"), ORDER.style)
+          applyRunFormat(stylesDoc, lrPr, runFmt)
+          linkedUpdated.push("run")
+        }
+        if (runRemoved.length) {
+          if (!lrPr) lrPr = firstChild(linked, "w:rPr")
+          removeStylePropTags(lrPr, runRemoved.map((n) => `w:${n}`))
+          cleanupEmptyProp(linked, lrPr)
+        }
+      }
+      if (linkedCreated) linkedUpdated.push("created")
+      linkedStyle = { styleId: linkId, created: linkedCreated, updated: linkedUpdated }
+    }
+  }
+
+  if (op.link === null && previousLinkId && previousLinkId !== styleId) {
+    const oldLinked = styleElements(stylesDoc).find((el) => attr(el, "w:styleId") === previousLinkId)
+    const backEl = oldLinked ? firstChild(oldLinked, "w:link") : null
+    if (backEl && attr(backEl, "w:val") === styleId) oldLinked.removeChild(backEl)
+  }
+
+  return {
+    styleId,
+    name: styleNameOf(target) || styleId,
+    created,
+    updated,
+    ...(linkedStyle ? { linkedStyle } : {}),
+  }
+}
+
 async function opSetParagraphStyle(model, op, env) {
   const p = resolveParagraph(model, op.index)
+  // Clear existing direct formatting first, then apply the requested style/properties.
+  const cleared = applyClearDirectFormatting(model.doc, p, op)
   const pPr = ensurePPr(p)
   const props = paragraphPropOptions(op)
   const { borderBottom, ...rest } = props
   applyParagraphProps(model.doc, pPr, rest)
   if (borderBottom) applyParagraphProps(model.doc, pPr, { borderBottom })
   applyParagraphPropRemovals(model.doc, pPr, op)
-  return { index: op.index }
+  return cleared ? { index: op.index, cleared } : { index: op.index }
 }
 
 async function opInsertTable(model, op, env) {
@@ -647,6 +1193,60 @@ async function opInsertPageBreak(model, op) {
   return insertElements(model, [p], op.index)
 }
 
+function isPageBreakElement(node) {
+  return node && node.tagName === "w:br" && attr(node, "w:type") === "page"
+}
+
+function runHasMeaningfulContent(run) {
+  for (const child of childElements(run)) {
+    if (child.tagName === "w:rPr") continue
+    if (child.tagName === "w:t") {
+      if ((child.textContent ?? "").length > 0) return true
+      continue
+    }
+    return true
+  }
+  return false
+}
+
+async function opRemovePageBreaks(model, op) {
+  const p = resolveParagraph(model, op.index)
+  const scope = op.scope === undefined || op.scope === null ? "all" : String(op.scope)
+  if (scope !== "all" && scope !== "start") {
+    throw new DocxError(`Invalid scope "${scope}" for remove_page_breaks. Use "all" (default) or "start".`, { code: "EARGS" })
+  }
+  let seenContent = false
+  let removed = 0
+  const touchedRuns = new Set()
+  for (const run of collectParagraphRuns(p)) {
+    for (const child of childElements(run)) {
+      if (child.tagName === "w:rPr") continue
+      if (isPageBreakElement(child)) {
+        if (scope === "all" || !seenContent) {
+          run.removeChild(child)
+          removed += 1
+          touchedRuns.add(run)
+        }
+        continue
+      }
+      if (child.tagName === "w:t") {
+        if ((child.textContent ?? "").trim().length > 0) seenContent = true
+        continue
+      }
+      if (child.tagName === "w:tab" || child.tagName === "w:softHyphen" || child.tagName === "w:lastRenderedPageBreak") continue
+      seenContent = true
+    }
+  }
+  let removedRuns = 0
+  for (const run of touchedRuns) {
+    if (!runHasMeaningfulContent(run)) {
+      run.parentNode?.removeChild(run)
+      removedRuns += 1
+    }
+  }
+  return { index: op.index, removed, removedRuns }
+}
+
 async function opInsertSection(model, op, env) {
   const doc = model.doc
   if (op.index === undefined || op.index === null || op.index === "end") {
@@ -659,6 +1259,17 @@ async function opInsertSection(model, op, env) {
   // Remove type on previous section copy? It keeps how it starts; fine.
   setSectPrType(doc, newSectPr, op.type || "nextPage")
   if (op.page) applyPageSetupToSectPr(doc, newSectPr, op.page)
+  // Do not silently inherit the previous section's page-number restart/format.
+  if (op.inheritPageNumbering !== true) {
+    const inherited = firstChild(newSectPr, "w:pgNumType")
+    if (inherited) newSectPr.removeChild(inherited)
+  }
+  if (op.pageNumberStart !== undefined || op.pageNumberFormat !== undefined) {
+    const pn = {}
+    if (op.pageNumberStart !== undefined) pn.start = op.pageNumberStart
+    if (op.pageNumberFormat !== undefined) pn.format = op.pageNumberFormat
+    applyPageNumberingToSectPr(doc, newSectPr, pn)
+  }
   const breakParagraph = makeSectionBreakParagraph(doc, prevSectPr)
   model.insertElements([breakParagraph], op.index)
   model.body.replaceChild(newSectPr, originalSectPr)
@@ -677,6 +1288,25 @@ async function opSetPageSetup(model, op) {
   return { sectionsUpdated: sections.map((s) => s.index) }
 }
 
+async function opSetPageNumbering(model, op) {
+  if (op.clear !== true && op.start === undefined && op.format === undefined) {
+    throw new DocxError("set_page_numbering requires start, format or clear=true.", { code: "EARGS" })
+  }
+  const sections = model.resolveSections(op.section, { defaultAll: true })
+  const opts = { clear: op.clear === true }
+  if (op.start !== undefined) opts.start = op.start
+  if (op.format !== undefined) opts.format = op.format
+  for (const sec of sections) applyPageNumberingToSectPr(model.doc, sec.sectPr, opts)
+  const settings = sections.map((sec) => {
+    const pn = readPageSetup(sec.sectPr).pageNumbering
+    return { section: sec.index, explicit: pn.explicit, start: pn.start, format: pn.format }
+  })
+  return {
+    sectionsUpdated: sections.map((s) => s.index),
+    pageNumbering: settings.length === 1 ? settings[0] : settings,
+  }
+}
+
 async function opSetHeaderFooter(model, op, env, kind) {
   const res = await setHeaderFooter(model, {
     kind,
@@ -689,6 +1319,32 @@ async function opSetHeaderFooter(model, op, env, kind) {
 }
 
 async function opInsertToc(model, op, env) {
+  const styles = readStyles(model.pkg)
+  const headingCounts = {}
+  let totalHeadings = 0
+  for (const block of model.blocks()) {
+    if (block.tagName !== "w:p") continue
+    const level = headingLevelOf(block, styles)
+    if (level >= 1 && level <= 6) {
+      const key = String(level)
+      headingCounts[key] = (headingCounts[key] ?? 0) + 1
+      totalHeadings += 1
+    }
+  }
+  const minLevel = Math.min(6, Math.max(1, Number(op.minLevel ?? 1)))
+  const maxLevel = Math.min(6, Math.max(minLevel, Number(op.maxLevel ?? 3)))
+  let headingsInRange = 0
+  for (const [level, count] of Object.entries(headingCounts)) {
+    const n = Number(level)
+    if (n >= minLevel && n <= maxLevel) headingsInRange += count
+  }
+  let warning
+  if (headingsInRange === 0) {
+    warning =
+      `No headings found in levels ${minLevel}-${maxLevel} (document has ${totalHeadings} heading(s)). ` +
+      "The TOC field was inserted but will have no entries until headings exist and the field is updated in Word."
+    if (op.requireHeadings === true) throw new DocxError(warning, { code: "ENOHEADINGS" })
+  }
   setUpdateFields(model.pkg, true)
   const p = makeTocParagraph(model.doc, {
     minLevel: op.minLevel,
@@ -696,7 +1352,13 @@ async function opInsertToc(model, op, env) {
     hyperlinks: op.hyperlinks,
     placeholder: op.placeholder,
   })
-  return insertElements(model, [p], op.index)
+  const info = insertElements(model, [p], op.index)
+  return {
+    ...info,
+    headingCounts,
+    headingsInRange,
+    ...(warning ? { warning } : {}),
+  }
 }
 
 async function opAddBookmark(model, op, env) {
@@ -905,6 +1567,7 @@ const HANDLERS = {
   replace_text: opReplaceText,
   format_text: opFormatText,
   set_paragraph_style: opSetParagraphStyle,
+  update_style: opUpdateStyle,
   insert_table: opInsertTable,
   update_table_cell: opUpdateTableCell,
   add_table_row: opAddTableRow,
@@ -912,8 +1575,10 @@ const HANDLERS = {
   merge_table_cells: opMergeTableCells,
   insert_image: opInsertImage,
   insert_page_break: opInsertPageBreak,
+  remove_page_breaks: opRemovePageBreaks,
   insert_section: opInsertSection,
   set_page_setup: opSetPageSetup,
+  set_page_numbering: opSetPageNumbering,
   set_header: (model, op, env) => opSetHeaderFooter(model, op, env, "header"),
   set_footer: (model, op, env) => opSetHeaderFooter(model, op, env, "footer"),
   insert_toc: opInsertToc,

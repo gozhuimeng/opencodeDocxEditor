@@ -216,6 +216,8 @@ export function readPageSetup(sectPr) {
     : null
   const cols = firstChild(sectPr, "w:cols")
   const typeEl = firstChild(sectPr, "w:type")
+  const pgNumType = firstChild(sectPr, "w:pgNumType")
+  const startAttr = pgNumType ? attr(pgNumType, "w:start") : null
   return {
     size: size
       ? {
@@ -229,7 +231,82 @@ export function readPageSetup(sectPr) {
     columns: cols ? Number(attr(cols, "w:num") ?? 1) : 1,
     breakType: attr(typeEl, "w:val") ?? "nextPage",
     titlePage: Boolean(firstChild(sectPr, "w:titlePg")),
+    pageNumbering: {
+      explicit: Boolean(pgNumType),
+      format: pgNumType ? attr(pgNumType, "w:fmt") ?? "decimal" : "decimal",
+      start: startAttr !== null && startAttr !== undefined && startAttr !== "" ? Number(startAttr) : null,
+    },
   }
+}
+
+export const PAGE_NUMBER_FORMATS = [
+  "decimal", "decimalZero", "upperRoman", "lowerRoman", "upperLetter", "lowerLetter",
+  "ordinal", "cardinalText", "ordinalText", "hex", "chicago", "ideographDigital",
+  "japaneseCounting", "aiueo", "iroha", "decimalFullWidth", "decimalHalfWidth",
+  "japaneseLegal", "japaneseDigitalTenThousand", "decimalEnclosedCircle", "decimalFullWidth2",
+  "aiueoFullWidth", "irohaFullWidth", "bullet", "ganada", "chosung",
+  "decimalEnclosedFullstop", "decimalEnclosedParen", "decimalEnclosedCircleChinese",
+  "ideographEnclosedCircle", "ideographTraditional", "ideographZodiac",
+  "ideographZodiacTraditional", "taiwaneseCounting", "ideographLegalTraditional",
+  "taiwaneseCountingThousand", "taiwaneseDigital", "chineseCounting",
+  "chineseLegalSimplified", "chineseCountingThousand", "koreanDigital", "koreanCounting",
+  "koreanLegal", "koreanDigital2", "vietnameseCounting", "russianLower", "russianUpper",
+  "none", "numberInDash", "hebrew1", "hebrew2", "arabicAlpha", "arabicAbjad",
+  "hindiVowels", "hindiConsonants", "hindiNumbers", "hindiCounting", "thaiLetters",
+  "thaiNumbers", "thaiCounting", "bahtText", "dollarText",
+]
+const PAGE_NUMBER_FORMAT_SET = new Set(PAGE_NUMBER_FORMATS)
+
+/**
+ * Apply page-numbering options to a w:sectPr element in place.
+ * @param {Document} doc
+ * @param {Element} sectPr
+ * @param {{ start?: number | null, format?: string | null, clear?: boolean }} opts
+ */
+export function applyPageNumberingToSectPr(doc, sectPr, opts = {}) {
+  const existing = firstChild(sectPr, "w:pgNumType")
+  if (opts.clear === true) {
+    if (existing) sectPr.removeChild(existing)
+    return sectPr
+  }
+  const hasStart = opts.start !== undefined
+  const hasFormat = opts.format !== undefined
+  if (!hasStart && !hasFormat) {
+    throw new DocxError("Page numbering options need start, format or clear=true.", { code: "EARGS" })
+  }
+  let start = null
+  if (hasStart && opts.start !== null) {
+    const n = Number(opts.start)
+    if (!Number.isInteger(n) || n < 0 || n > 32767) {
+      throw new DocxError(`Invalid page number start "${opts.start}". Use an integer between 0 and 32767 (or null to remove it).`, {
+        code: "EARGS",
+      })
+    }
+    start = n
+  }
+  let format = null
+  if (hasFormat && opts.format !== null) {
+    const fmt = String(opts.format)
+    if (!PAGE_NUMBER_FORMAT_SET.has(fmt)) {
+      throw new DocxError(
+        `Invalid page number format "${fmt}". Common values: decimal, lowerRoman, upperRoman, lowerLetter, upperLetter, chineseCounting, chineseCountingThousand.`,
+        { code: "EARGS" },
+      )
+    }
+    format = fmt
+  }
+  if (!existing && start === null && format === null) return sectPr
+  const pgNumType = existing ?? insertOrdered(sectPr, doc.createElement("w:pgNumType"), ORDER.sectPr)
+  if (hasStart) {
+    if (start === null) pgNumType.removeAttribute("w:start")
+    else pgNumType.setAttribute("w:start", String(start))
+  }
+  if (hasFormat) {
+    if (format === null) pgNumType.removeAttribute("w:fmt")
+    else pgNumType.setAttribute("w:fmt", format)
+  }
+  if (pgNumType.attributes.length === 0) sectPr.removeChild(pgNumType)
+  return sectPr
 }
 
 /** Usable content width of a section in twips. */

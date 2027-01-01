@@ -30,6 +30,16 @@ function normalizeColor(value) {
   return null
 }
 
+function removeIfEmpty(parent, node) {
+  if (!node || node.parentNode !== parent) return
+  if ((node.attributes?.length ?? 0) === 0 && childElements(node).length === 0) parent.removeChild(node)
+}
+
+function removeChildTag(parent, qname) {
+  const node = firstChild(parent, qname)
+  if (node) parent.removeChild(node)
+}
+
 /**
  * Apply character formatting to a w:rPr element.
  * @param {Document} doc
@@ -40,6 +50,10 @@ export function applyRunFormat(doc, rPr, fmt = {}) {
   const setToggle = (name, value) => {
     if (value === undefined) return
     const existing = firstChild(rPr, `w:${name}`)
+    if (value === null) {
+      if (existing) rPr.removeChild(existing)
+      return
+    }
     if (value === true) {
       ensureChild(rPr, `w:${name}`, ORDER.rPr)
     } else if (value === false) {
@@ -54,60 +68,87 @@ export function applyRunFormat(doc, rPr, fmt = {}) {
   setToggle("i", fmt.italic)
   setToggle("strike", fmt.strike)
   if (fmt.underline !== undefined) {
-    const node = ensureChild(rPr, "w:u", ORDER.rPr)
-    if (fmt.underline === false) node.setAttribute("w:val", "none")
-    else if (typeof fmt.underline === "string") node.setAttribute("w:val", fmt.underline)
-    else node.setAttribute("w:val", "single")
+    if (fmt.underline === null) removeChildTag(rPr, "w:u")
+    else {
+      const node = ensureChild(rPr, "w:u", ORDER.rPr)
+      if (fmt.underline === false) node.setAttribute("w:val", "none")
+      else if (typeof fmt.underline === "string") node.setAttribute("w:val", fmt.underline)
+      else node.setAttribute("w:val", "single")
+    }
   }
   if (fmt.color !== undefined) {
-    const color = normalizeColor(fmt.color)
-    if (!color) throw new DocxError(`Invalid color "${fmt.color}". Use a hex value like "FF0000".`, { code: "ECOLOR" })
-    ensureChild(rPr, "w:color", ORDER.rPr).setAttribute("w:val", color)
+    if (fmt.color === null) removeChildTag(rPr, "w:color")
+    else {
+      const color = normalizeColor(fmt.color)
+      if (!color) throw new DocxError(`Invalid color "${fmt.color}". Use a hex value like "FF0000".`, { code: "ECOLOR" })
+      ensureChild(rPr, "w:color", ORDER.rPr).setAttribute("w:val", color)
+    }
   }
   if (fmt.highlight !== undefined) {
-    const node = ensureChild(rPr, "w:highlight", ORDER.rPr)
-    if (!HIGHLIGHT_COLORS.has(fmt.highlight)) {
-      throw new DocxError(`Invalid highlight color "${fmt.highlight}".`, { code: "ECOLOR" })
-    }
-    node.setAttribute("w:val", fmt.highlight)
-  }
-  if (fmt.size !== undefined && fmt.size !== null) {
-    const halfPoints = Math.round(Number(fmt.size) * 2)
-    if (!Number.isFinite(halfPoints) || halfPoints <= 0) throw new DocxError(`Invalid font size "${fmt.size}".`, { code: "EFONT" })
-    ensureChild(rPr, "w:sz", ORDER.rPr).setAttribute("w:val", String(halfPoints))
-    ensureChild(rPr, "w:szCs", ORDER.rPr).setAttribute("w:val", String(halfPoints))
-  }
-  if (fmt.font !== undefined && fmt.font !== null) {
-    const rFonts = ensureChild(rPr, "w:rFonts", ORDER.rPr)
-    if (typeof fmt.font === "string") {
-      rFonts.setAttribute("w:ascii", fmt.font)
-      rFonts.setAttribute("w:hAnsi", fmt.font)
-      rFonts.setAttribute("w:eastAsia", fmt.font)
-      rFonts.setAttribute("w:cs", fmt.font)
-    } else if (typeof fmt.font === "object") {
-      if (fmt.font.ascii) rFonts.setAttribute("w:ascii", fmt.font.ascii)
-      if (fmt.font.hAnsi) rFonts.setAttribute("w:hAnsi", fmt.font.hAnsi)
-      if (fmt.font.eastAsia) rFonts.setAttribute("w:eastAsia", fmt.font.eastAsia)
-      if (fmt.font.cs) rFonts.setAttribute("w:cs", fmt.font.cs)
+    if (fmt.highlight === null) removeChildTag(rPr, "w:highlight")
+    else {
+      const node = ensureChild(rPr, "w:highlight", ORDER.rPr)
+      if (!HIGHLIGHT_COLORS.has(fmt.highlight)) {
+        throw new DocxError(`Invalid highlight color "${fmt.highlight}".`, { code: "ECOLOR" })
+      }
+      node.setAttribute("w:val", fmt.highlight)
     }
   }
-  if (fmt.superscript === true) ensureChild(rPr, "w:vertAlign", ORDER.rPr).setAttribute("w:val", "superscript")
-  if (fmt.subscript === true) ensureChild(rPr, "w:vertAlign", ORDER.rPr).setAttribute("w:val", "subscript")
+  if (fmt.size !== undefined) {
+    if (fmt.size === null) {
+      removeChildTag(rPr, "w:sz")
+      removeChildTag(rPr, "w:szCs")
+    } else {
+      const halfPoints = Math.round(Number(fmt.size) * 2)
+      if (!Number.isFinite(halfPoints) || halfPoints <= 0) throw new DocxError(`Invalid font size "${fmt.size}".`, { code: "EFONT" })
+      ensureChild(rPr, "w:sz", ORDER.rPr).setAttribute("w:val", String(halfPoints))
+      ensureChild(rPr, "w:szCs", ORDER.rPr).setAttribute("w:val", String(halfPoints))
+    }
+  }
+  if (fmt.font !== undefined) {
+    if (fmt.font === null) {
+      removeChildTag(rPr, "w:rFonts")
+    } else {
+      const rFonts = ensureChild(rPr, "w:rFonts", ORDER.rPr)
+      if (typeof fmt.font === "string") {
+        rFonts.setAttribute("w:ascii", fmt.font)
+        rFonts.setAttribute("w:hAnsi", fmt.font)
+        rFonts.setAttribute("w:eastAsia", fmt.font)
+        rFonts.setAttribute("w:cs", fmt.font)
+      } else if (fmt.font && typeof fmt.font === "object") {
+        for (const key of ["ascii", "hAnsi", "eastAsia", "cs"]) {
+          if (fmt.font[key] === undefined) continue
+          if (fmt.font[key] === null) rFonts.removeAttribute(`w:${key}`)
+          else rFonts.setAttribute(`w:${key}`, fmt.font[key])
+        }
+      }
+      removeIfEmpty(rPr, rFonts)
+    }
+  }
+  if (fmt.superscript === null) removeChildTag(rPr, "w:vertAlign")
+  else if (fmt.superscript === true) ensureChild(rPr, "w:vertAlign", ORDER.rPr).setAttribute("w:val", "superscript")
+  if (fmt.subscript === null) removeChildTag(rPr, "w:vertAlign")
+  else if (fmt.subscript === true) ensureChild(rPr, "w:vertAlign", ORDER.rPr).setAttribute("w:val", "subscript")
   if (fmt.vertAlign !== undefined) {
     if (fmt.vertAlign === null || fmt.vertAlign === false) {
-      const node = firstChild(rPr, "w:vertAlign")
-      if (node) rPr.removeChild(node)
+      removeChildTag(rPr, "w:vertAlign")
     } else {
       ensureChild(rPr, "w:vertAlign", ORDER.rPr).setAttribute("w:val", String(fmt.vertAlign))
     }
   }
-  if (fmt.shading) {
-    const shd = ensureChild(rPr, "w:shd", ORDER.rPr)
-    shd.setAttribute("w:val", "clear")
-    shd.setAttribute("w:color", "auto")
-    shd.setAttribute("w:fill", normalizeColor(fmt.shading) ?? "F2F2F2")
+  if (fmt.shading !== undefined) {
+    if (fmt.shading === null || fmt.shading === false) removeChildTag(rPr, "w:shd")
+    else if (fmt.shading) {
+      const shd = ensureChild(rPr, "w:shd", ORDER.rPr)
+      shd.setAttribute("w:val", "clear")
+      shd.setAttribute("w:color", "auto")
+      shd.setAttribute("w:fill", normalizeColor(fmt.shading) ?? "F2F2F2")
+    }
   }
-  if (fmt.style) ensureChild(rPr, "w:rStyle", ORDER.rPr).setAttribute("w:val", fmt.style)
+  if (fmt.style !== undefined) {
+    if (fmt.style === null) removeChildTag(rPr, "w:rStyle")
+    else ensureChild(rPr, "w:rStyle", ORDER.rPr).setAttribute("w:val", fmt.style)
+  }
   return rPr
 }
 
@@ -197,89 +238,156 @@ const ALIGN_MAP = {
  * @param {object} opts
  */
 export function applyParagraphProps(doc, pPr, opts = {}) {
-  if (opts.style) ensureChild(pPr, "w:pStyle", ORDER.pPr).setAttribute("w:val", String(opts.style))
-  if (opts.keepNext !== undefined) {
-    if (opts.keepNext) ensureChild(pPr, "w:keepNext", ORDER.pPr)
-    else firstChild(pPr, "w:keepNext")?.parentNode?.removeChild(firstChild(pPr, "w:keepNext"))
+  if (opts.style !== undefined) {
+    if (opts.style === null || opts.style === false) removeChildTag(pPr, "w:pStyle")
+    else ensureChild(pPr, "w:pStyle", ORDER.pPr).setAttribute("w:val", String(opts.style))
   }
-  if (opts.keepLines !== undefined) {
-    if (opts.keepLines) ensureChild(pPr, "w:keepLines", ORDER.pPr)
-    else firstChild(pPr, "w:keepLines")?.parentNode?.removeChild(firstChild(pPr, "w:keepLines"))
-  }
-  if (opts.pageBreakBefore !== undefined) {
-    if (opts.pageBreakBefore) ensureChild(pPr, "w:pageBreakBefore", ORDER.pPr)
-    else firstChild(pPr, "w:pageBreakBefore")?.parentNode?.removeChild(firstChild(pPr, "w:pageBreakBefore"))
-  }
-  if (opts.numPr) {
-    const numPr = ensureChild(pPr, "w:numPr", ORDER.pPr)
-    for (const c of childElements(numPr)) numPr.removeChild(c)
-    numPr.appendChild(el(doc, "w:ilvl", { "w:val": String(opts.numPr.level ?? 0) }))
-    numPr.appendChild(el(doc, "w:numId", { "w:val": String(opts.numPr.numId) }))
-  }
-  if (opts.borderBottom) {
-    const pBdr = ensureChild(pPr, "w:pBdr", ORDER.pPr)
-    const old = firstChild(pBdr, "w:bottom")
-    if (old) pBdr.removeChild(old)
-    const b = opts.borderBottom
-    pBdr.appendChild(
-      el(doc, "w:bottom", {
-        "w:val": b.val ?? "single",
-        "w:sz": String(b.sz ?? 6),
-        "w:space": String(b.space ?? 1),
-        "w:color": b.color ?? "auto",
-      }),
-    )
-    // pBdr children order: top, left, bottom, right
-    const top = firstChild(pBdr, "w:top")
-    if (top) pBdr.insertBefore(top, firstChild(pBdr, "w:left") ?? pBdr.firstChild)
-  }
-  if (opts.shading) {
-    const shd = ensureChild(pPr, "w:shd", ORDER.pPr)
-    shd.setAttribute("w:val", "clear")
-    shd.setAttribute("w:color", "auto")
-    shd.setAttribute("w:fill", String(opts.shading).replace(/^#/, "").toUpperCase())
-  }
-  if (opts.spacing && typeof opts.spacing === "object") {
-    const spacing = ensureChild(pPr, "w:spacing", ORDER.pPr)
-    const s = opts.spacing
-    if (s.before !== undefined) spacing.setAttribute("w:before", String(Math.round(Number(s.before) * 20)))
-    if (s.after !== undefined) spacing.setAttribute("w:after", String(Math.round(Number(s.after) * 20)))
-    if (s.line !== undefined) {
-      spacing.setAttribute("w:line", String(Math.round(Number(s.line) * 240)))
-      spacing.setAttribute("w:lineRule", s.lineRule ?? "auto")
-    }
-    if (s.linePt !== undefined) {
-      spacing.setAttribute("w:line", String(Math.round(Number(s.linePt) * 20)))
-      spacing.setAttribute("w:lineRule", "exact")
-    }
-    if (s.beforeLines !== undefined) spacing.setAttribute("w:beforeLines", String(Math.round(Number(s.beforeLines) * 100)))
-    if (s.afterLines !== undefined) spacing.setAttribute("w:afterLines", String(Math.round(Number(s.afterLines) * 100)))
-  }
-  if (opts.indent && typeof opts.indent === "object") {
-    const ind = ensureChild(pPr, "w:ind", ORDER.pPr)
-    const i = opts.indent
-    const setLen = (key, value) => {
-      if (value === undefined) return
-      ind.setAttribute(`w:${key}`, String(parseLengthToTwips(value, "cm")))
-    }
-    setLen("left", i.left)
-    setLen("right", i.right)
-    if (i.firstLine !== undefined) {
-      setLen("firstLine", i.firstLine)
-      ind.removeAttribute("w:hanging")
-    }
-    if (i.hanging !== undefined) {
-      setLen("hanging", i.hanging)
-      ind.removeAttribute("w:firstLine")
+  const setParagraphToggle = (tag, value) => {
+    if (value === undefined) return
+    const existing = firstChild(pPr, tag)
+    if (value === null || value === false) {
+      if (existing) pPr.removeChild(existing)
+    } else if (value) {
+      ensureChild(pPr, tag, ORDER.pPr)
     }
   }
-  if (opts.align) {
-    const mapped = ALIGN_MAP[String(opts.align).toLowerCase()]
-    if (!mapped) throw new DocxError(`Invalid alignment "${opts.align}". Use left, center, right, justify.`, { code: "EALIGN" })
-    ensureChild(pPr, "w:jc", ORDER.pPr).setAttribute("w:val", mapped)
+  setParagraphToggle("w:keepNext", opts.keepNext)
+  setParagraphToggle("w:keepLines", opts.keepLines)
+  setParagraphToggle("w:pageBreakBefore", opts.pageBreakBefore)
+  if (opts.numPr !== undefined) {
+    if (opts.numPr === null || opts.numPr === false) removeChildTag(pPr, "w:numPr")
+    else if (opts.numPr && typeof opts.numPr === "object") {
+      const numPr = ensureChild(pPr, "w:numPr", ORDER.pPr)
+      for (const c of childElements(numPr)) numPr.removeChild(c)
+      numPr.appendChild(el(doc, "w:ilvl", { "w:val": String(opts.numPr.level ?? 0) }))
+      numPr.appendChild(el(doc, "w:numId", { "w:val": String(opts.numPr.numId) }))
+    }
+  }
+  if (opts.borderBottom !== undefined) {
+    if (opts.borderBottom === null || opts.borderBottom === false) {
+      const pBdr = firstChild(pPr, "w:pBdr")
+      const bottom = pBdr ? firstChild(pBdr, "w:bottom") : null
+      if (bottom) pBdr.removeChild(bottom)
+      if (pBdr) removeIfEmpty(pPr, pBdr)
+    } else if (opts.borderBottom) {
+      const pBdr = ensureChild(pPr, "w:pBdr", ORDER.pPr)
+      const old = firstChild(pBdr, "w:bottom")
+      if (old) pBdr.removeChild(old)
+      const b = opts.borderBottom
+      pBdr.appendChild(
+        el(doc, "w:bottom", {
+          "w:val": b.val ?? "single",
+          "w:sz": String(b.sz ?? 6),
+          "w:space": String(b.space ?? 1),
+          "w:color": b.color ?? "auto",
+        }),
+      )
+      // pBdr children order: top, left, bottom, right
+      const top = firstChild(pBdr, "w:top")
+      if (top) pBdr.insertBefore(top, firstChild(pBdr, "w:left") ?? pBdr.firstChild)
+    }
+  }
+  if (opts.shading !== undefined) {
+    if (opts.shading === null || opts.shading === false) removeChildTag(pPr, "w:shd")
+    else if (opts.shading) {
+      const shd = ensureChild(pPr, "w:shd", ORDER.pPr)
+      shd.setAttribute("w:val", "clear")
+      shd.setAttribute("w:color", "auto")
+      shd.setAttribute("w:fill", String(opts.shading).replace(/^#/, "").toUpperCase())
+    }
+  }
+  if (opts.spacing !== undefined) {
+    if (opts.spacing === null || opts.spacing === false) {
+      removeChildTag(pPr, "w:spacing")
+    } else if (opts.spacing && typeof opts.spacing === "object") {
+      const spacing = ensureChild(pPr, "w:spacing", ORDER.pPr)
+      const s = opts.spacing
+      const setAttr = (name, value, transform) => {
+        if (value === undefined) return
+        if (value === null) spacing.removeAttribute(`w:${name}`)
+        else spacing.setAttribute(`w:${name}`, transform(value))
+      }
+      setAttr("before", s.before, (v) => String(Math.round(Number(v) * 20)))
+      setAttr("after", s.after, (v) => String(Math.round(Number(v) * 20)))
+      setAttr("beforeLines", s.beforeLines, (v) => String(Math.round(Number(v) * 100)))
+      setAttr("afterLines", s.afterLines, (v) => String(Math.round(Number(v) * 100)))
+      if (s.line !== undefined) {
+        if (s.line === null) {
+          spacing.removeAttribute("w:line")
+          spacing.removeAttribute("w:lineRule")
+        } else {
+          spacing.setAttribute("w:line", String(Math.round(Number(s.line) * 240)))
+          if (s.lineRule === null) spacing.removeAttribute("w:lineRule")
+          else spacing.setAttribute("w:lineRule", s.lineRule ?? "auto")
+        }
+      } else if (s.lineRule !== undefined) {
+        if (s.lineRule === null) spacing.removeAttribute("w:lineRule")
+        else spacing.setAttribute("w:lineRule", String(s.lineRule))
+      }
+      if (s.linePt !== undefined) {
+        if (s.linePt === null) {
+          spacing.removeAttribute("w:line")
+          spacing.removeAttribute("w:lineRule")
+        } else {
+          spacing.setAttribute("w:line", String(Math.round(Number(s.linePt) * 20)))
+          spacing.setAttribute("w:lineRule", "exact")
+        }
+      }
+      removeIfEmpty(pPr, spacing)
+    }
+  }
+  if (opts.indent !== undefined) {
+    if (opts.indent === null || opts.indent === false) {
+      removeChildTag(pPr, "w:ind")
+    } else if (opts.indent && typeof opts.indent === "object") {
+      const ind = ensureChild(pPr, "w:ind", ORDER.pPr)
+      const i = opts.indent
+      const setLen = (key, value) => {
+        if (value === undefined) return
+        if (value === null) {
+          ind.removeAttribute(`w:${key}`)
+          return
+        }
+        ind.setAttribute(`w:${key}`, String(parseLengthToTwips(value, "cm")))
+      }
+      setLen("left", i.left)
+      setLen("right", i.right)
+      if (i.firstLine !== undefined) {
+        if (i.firstLine === null) ind.removeAttribute("w:firstLine")
+        else {
+          setLen("firstLine", i.firstLine)
+          ind.removeAttribute("w:hanging")
+        }
+      }
+      if (i.hanging !== undefined) {
+        if (i.hanging === null) ind.removeAttribute("w:hanging")
+        else {
+          setLen("hanging", i.hanging)
+          ind.removeAttribute("w:firstLine")
+        }
+      }
+      removeIfEmpty(pPr, ind)
+    }
+  }
+  if (opts.align !== undefined) {
+    if (opts.align === null || opts.align === false) {
+      removeChildTag(pPr, "w:jc")
+    } else {
+      const mapped = ALIGN_MAP[String(opts.align).toLowerCase()]
+      if (!mapped) throw new DocxError(`Invalid alignment "${opts.align}". Use left, center, right, justify.`, { code: "EALIGN" })
+      ensureChild(pPr, "w:jc", ORDER.pPr).setAttribute("w:val", mapped)
+    }
   }
   if (opts.outlineLevel !== undefined) {
-    ensureChild(pPr, "w:outlineLvl", ORDER.pPr).setAttribute("w:val", String(opts.outlineLevel))
+    if (opts.outlineLevel === null) {
+      removeChildTag(pPr, "w:outlineLvl")
+    } else {
+      const level = Number(opts.outlineLevel)
+      if (!Number.isInteger(level) || level < 0 || level > 8) {
+        throw new DocxError(`Invalid outlineLevel "${opts.outlineLevel}". Use an integer 0-8 (0 = Heading 1).`, { code: "EARGS" })
+      }
+      ensureChild(pPr, "w:outlineLvl", ORDER.pPr).setAttribute("w:val", String(level))
+    }
   }
   return pPr
 }

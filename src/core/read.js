@@ -245,6 +245,57 @@ function readCoreMetadata(pkg) {
   }
 }
 
+function describeStyleSummary(style) {
+  const parts = []
+  const r = style.rPr
+  if (r) {
+    if (r.sizePt !== undefined) parts.push(`${r.sizePt}pt`)
+    if (r.bold === true) parts.push("bold")
+    if (r.italic === true) parts.push("italic")
+    if (r.underline === true) parts.push("underline")
+    if (r.strike === true) parts.push("strike")
+    if (r.color) parts.push(`color=${r.color}`)
+    if (r.font) parts.push(`font=${r.font}`)
+    if (r.highlight) parts.push(`highlight=${r.highlight}`)
+    if (r.vertAlign) parts.push(`vertAlign=${r.vertAlign}`)
+    if (r.shading) parts.push(`shading=${r.shading}`)
+    if (r.style) parts.push(`rStyle=${r.style}`)
+  }
+  const p = style.pPr
+  if (p) {
+    if (p.outlineLevel !== undefined) parts.push(`outline=${p.outlineLevel}`)
+    if (p.align) parts.push(`align=${p.align}`)
+    if (p.keepNext) parts.push("keepNext")
+    if (p.keepLines) parts.push("keepLines")
+    if (p.pageBreakBefore) parts.push("pageBreakBefore")
+    if (p.spacing) {
+      const s = p.spacing
+      const bits = []
+      if (s.beforePt !== undefined) bits.push(`before=${s.beforePt}pt`)
+      if (s.afterPt !== undefined) bits.push(`after=${s.afterPt}pt`)
+      if (s.beforeLines !== undefined) bits.push(`beforeLines=${s.beforeLines}`)
+      if (s.afterLines !== undefined) bits.push(`afterLines=${s.afterLines}`)
+      if (s.linePt !== undefined) bits.push(`line=${s.linePt}pt(${s.lineRule})`)
+      else if (s.line !== undefined) bits.push(`line=${s.line}`)
+      if (bits.length) parts.push(`spacing ${bits.join(" ")}`)
+    }
+    if (p.indent) {
+      const i = p.indent
+      const bits = []
+      if (i.leftCm !== undefined) bits.push(`left=${i.leftCm}cm`)
+      if (i.rightCm !== undefined) bits.push(`right=${i.rightCm}cm`)
+      if (i.firstLineCm !== undefined) bits.push(`firstLine=${i.firstLineCm}cm`)
+      if (i.hangingCm !== undefined) bits.push(`hanging=${i.hangingCm}cm`)
+      if (bits.length) parts.push(`indent ${bits.join(" ")}`)
+    }
+  }
+  if (style.basedOn) parts.push(`basedOn=${style.basedOn}`)
+  if (style.next) parts.push(`next=${style.next}`)
+  if (style.link) parts.push(`link=${style.link}`)
+  if (style.customStyle) parts.push("custom")
+  return parts.join(", ") || "(no explicit properties)"
+}
+
 /**
  * Human/model readable description of a .docx document.
  * @param {import("./document.js").DocumentModel} model
@@ -293,6 +344,15 @@ export async function describeDocx(model, opts = {}) {
         else label = `P[${styleName}]`
       }
       const pPr = firstChild(block, "w:pPr")
+      const breakSectPr = pPr ? firstChild(pPr, "w:sectPr") : null
+      let breakType = null
+      if (breakSectPr) {
+        // w:type lives on the following section's sectPr and describes the break between sections.
+        const endingSection = sections.find((sec) => sec.endBlock === index && sec.paragraph === block)
+        const nextSection = endingSection ? sections[endingSection.index] : null
+        const typeSource = nextSection?.sectPr ?? breakSectPr
+        breakType = readPageSetup(typeSource)?.breakType ?? "nextPage"
+      }
       const numPr = pPr ? firstChild(pPr, "w:numPr") : null
       let listInfo = ""
       if (numPr) {
@@ -305,7 +365,15 @@ export async function describeDocx(model, opts = {}) {
       }
       let text = visibleTextWithFields(block)
       const trimmed = text.replace(/\s+$/, "")
-      const displayText = trimmed.length ? trimmed.replace(/\n/g, "\\n") : "(empty)"
+      let displayText
+      if (trimmed.length) {
+        displayText = trimmed.replace(/\n/g, "\\n")
+        if (breakType) displayText += ` [section break: ${breakType}]`
+      } else if (breakType) {
+        displayText = `[section break: ${breakType}]`
+      } else {
+        displayText = "(empty)"
+      }
       let line = `[${index}] ${label}${listInfo}: ${displayText}`
       if (detail === "runs") line += `\n    runs=${formatRunLine(block, relById, pkg)}`
       lines.push(line)
@@ -335,7 +403,15 @@ export async function describeDocx(model, opts = {}) {
       const sizeStr = size ? `${size.name ? size.name + " " : ""}${size.widthCm}×${size.heightCm}cm ${size.orientation}` : "unknown size"
       const m = info?.margins
       const mStr = m ? `margins T${m.top} R${m.right} B${m.bottom} L${m.left}cm (header ${m.header}, footer ${m.footer}, gutter ${m.gutter})` : "margins unknown"
-      lines.push(`- Section ${sec.index}: ${sizeStr}, ${mStr}, blocks ${sec.startBlock}..${sec.endBlock}, break=${info?.breakType}${info?.titlePage ? ", different first page" : ""}`)
+      const pn = info?.pageNumbering
+      let pnStr = "page numbering default"
+      if (pn?.explicit) {
+        const bits = []
+        if (pn.start !== null) bits.push(`start=${pn.start}`)
+        bits.push(`fmt=${pn.format}`)
+        pnStr = `page numbering ${bits.join(" ")}`
+      }
+      lines.push(`- Section ${sec.index}: ${sizeStr}, ${mStr}, blocks ${sec.startBlock}..${sec.endBlock}, break=${info?.breakType}${info?.titlePage ? ", different first page" : ""}, ${pnStr}`)
     }
   }
 
@@ -417,9 +493,23 @@ export async function describeDocx(model, opts = {}) {
   }
 
   if (include && include.has("styles")) {
-    const paraStyles = [...styles.values()].filter((s) => s.type === "paragraph").map((s) => `${s.id} (${s.name})`)
-    if (paraStyles.length) lines.push(`Paragraph styles: ${paraStyles.join(", ")}`)
-    const tableStyles = [...styles.values()].filter((s) => s.type === "table").map((s) => s.id)
+    const allStyles = [...styles.values()]
+    const paraStyles = allStyles.filter((s) => s.type === "paragraph")
+    if (paraStyles.length) {
+      lines.push(`Paragraph styles (${paraStyles.length}):`)
+      for (const style of paraStyles) {
+        const tag = style.default ? ", default" : ""
+        lines.push(`- ${style.name} (${style.id}${tag}): ${describeStyleSummary(style)}`)
+      }
+    }
+    const charStyles = allStyles.filter((s) => s.type === "character" && !s.default)
+    if (charStyles.length) {
+      lines.push(`Character styles (${charStyles.length}):`)
+      for (const style of charStyles) {
+        lines.push(`- ${style.name} (${style.id}): ${describeStyleSummary(style)}`)
+      }
+    }
+    const tableStyles = allStyles.filter((s) => s.type === "table").map((s) => s.id)
     if (tableStyles.length) lines.push(`Table styles: ${tableStyles.join(", ")}`)
   }
 

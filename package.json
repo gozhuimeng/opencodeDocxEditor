@@ -1,6 +1,6 @@
 {
   "name": "@zephyr.m/opencode-docx-editor",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "OpenCode V2 plugin for creating, reading, editing and rendering Word documents (.docx; legacy .doc read-only)",
   "type": "module",
   "license": "MIT",

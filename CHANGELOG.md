@@ -1,5 +1,40 @@
 # Changelog
 
+## 0.1.1
+
+Next-phase editing capabilities (temporary test version; to be released as 0.2.0 after testing).
+
+- `update_style` operation: upsert style definitions in `word/styles.xml` (create or incrementally
+  update), matching existing styles by `styleId` or `name` (case-insensitive, including localised
+  built-in styles such as `styleId="2"`, `name="heading 2"`). Supports paragraph properties
+  (spacing, indent, alignment, keepNext/keepLines/pageBreakBefore, border, shading, outlineLevel),
+  character properties (bold/italic/underline/strike/color/size/font/highlight/vertAlign),
+  `basedOn`/`next`/`link`, `qFormat`/`customStyle`/`builtIn`/`default`/`uiPriority`, and
+  `removeParagraphProps`/`removeRunProps`. Linked character styles (e.g. `标题 2 Char`) are
+  synchronised with run changes. Creates `word/styles.xml` if missing.
+- Section page numbering:
+  - new `set_page_numbering` operation (`section`, `start`, `format`, `clear`; `null` removes
+    the attribute) writing `w:pgNumType`;
+  - `insert_section` accepts `pageNumberStart`/`pageNumberFormat` and no longer inherits the
+    previous section's page-number restart/format by default (`inheritPageNumbering: true` keeps it);
+  - `readPageSetup` / `docx_read` sections show break type and `page numbering start=… fmt=…`.
+- Direct formatting cleanup: `set_paragraph_style` and `update_paragraph` accept
+  `clearDirectFormatting` (`true` or an array of property names), `clearRunFormatting`,
+  `keepParagraphProps`, `keepRunProps`. Paragraph `pStyle`/`sectPr` and run `rStyle` (plus
+  hyperlinks/images/fields) are preserved. `spacing`, `indent`, `align`, `outlineLevel` and nested
+  attributes accept `null` to remove the element/attribute. `outlineLevel` is now supported on
+  paragraph operations (`insert_paragraph`, `update_paragraph`, `set_paragraph_style`).
+- New `remove_page_breaks` operation: removes run-level `<w:br w:type="page"/>` breaks
+  (`scope: "all"` or `"start"`), cleans up empty runs and keeps the paragraph.
+- `docx_read` enhancements:
+  - `include: ["styles"]` now prints paragraph/character style definitions with explicit size,
+    bold/italic/underline/colour/font, outline level, spacing/indent, basedOn/next/link;
+  - section-break paragraphs are labelled `[section break: nextPage]` (or continuous/evenPage/oddPage).
+- `insert_toc` scans headings before inserting, returns `headingCounts` and `headingsInRange`, and
+  returns a `warning` when no headings match the requested level range (`requireHeadings: true`
+  turns it into an error).
+- Tests: 37 total.
+
 ## 0.1.0
 
 First stable release: the 0.0.x line (including the verified 0.0.4 fixes) is promoted to `main`.

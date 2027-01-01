@@ -1,6 +1,7 @@
 import { appendRunContent, applyRunFormat } from "./ooxml/builder.js"
 import { ommlToText } from "./ooxml/formula.js"
-import { childElements, firstChild, insertOrdered } from "./xml.js"
+import { twipsToCm } from "./page.js"
+import { attr, childElements, firstChild, insertOrdered } from "./xml.js"
 
 const INLINE_CONTAINERS = new Set(["w:hyperlink", "w:ins", "w:moveTo", "w:smartTag", "w:sdtContent", "w:fldSimple"])
 const SPECIAL_RUN_CHILDREN = new Set([
@@ -305,7 +306,102 @@ export function paragraphStyleId(p) {
   return pStyle ? pStyle.getAttribute("w:val") : null
 }
 
-/** Map of styleId -> { name, type, basedOn } from word/styles.xml. */
+function toggleOn(node) {
+  if (!node) return false
+  const v = attr(node, "w:val")
+  return v === null || !["0", "false", "off"].includes(String(v).toLowerCase())
+}
+
+function round2(n) {
+  return Math.round(n * 100) / 100
+}
+
+/** Read explicitly-set paragraph properties from a style's w:pPr. */
+export function readStyleParagraphProps(pPr) {
+  if (!pPr) return null
+  const out = {}
+  const jc = firstChild(pPr, "w:jc")
+  if (jc) out.align = attr(jc, "w:val")
+  const outline = firstChild(pPr, "w:outlineLvl")
+  if (outline) {
+    const v = Number(attr(outline, "w:val"))
+    if (Number.isFinite(v)) out.outlineLevel = v
+  }
+  for (const [tag, key] of [["w:keepNext", "keepNext"], ["w:keepLines", "keepLines"], ["w:pageBreakBefore", "pageBreakBefore"]]) {
+    const el = firstChild(pPr, tag)
+    if (el) out[key] = toggleOn(el)
+  }
+  const spacingEl = firstChild(pPr, "w:spacing")
+  if (spacingEl) {
+    const spacing = {}
+    const before = attr(spacingEl, "w:before")
+    if (before !== null) spacing.beforePt = round2(Number(before) / 20)
+    const after = attr(spacingEl, "w:after")
+    if (after !== null) spacing.afterPt = round2(Number(after) / 20)
+    const beforeLines = attr(spacingEl, "w:beforeLines")
+    if (beforeLines !== null) spacing.beforeLines = round2(Number(beforeLines) / 100)
+    const afterLines = attr(spacingEl, "w:afterLines")
+    if (afterLines !== null) spacing.afterLines = round2(Number(afterLines) / 100)
+    const line = attr(spacingEl, "w:line")
+    const lineRule = attr(spacingEl, "w:lineRule")
+    if (line !== null) {
+      if (lineRule && lineRule !== "auto") {
+        spacing.linePt = round2(Number(line) / 20)
+        spacing.lineRule = lineRule
+      } else {
+        spacing.line = round2(Number(line) / 240)
+        spacing.lineRule = "auto"
+      }
+    } else if (lineRule !== null) {
+      spacing.lineRule = lineRule
+    }
+    if (Object.keys(spacing).length) out.spacing = spacing
+  }
+  const indEl = firstChild(pPr, "w:ind")
+  if (indEl) {
+    const indent = {}
+    for (const [key, outKey] of [["left", "leftCm"], ["right", "rightCm"], ["firstLine", "firstLineCm"], ["hanging", "hangingCm"]]) {
+      const raw = attr(indEl, `w:${key}`)
+      if (raw !== null) indent[outKey] = twipsToCm(Number(raw))
+    }
+    if (Object.keys(indent).length) out.indent = indent
+  }
+  return Object.keys(out).length ? out : null
+}
+
+/** Read explicitly-set character properties from a style's w:rPr. */
+export function readStyleRunProps(rPr) {
+  if (!rPr) return null
+  const out = {}
+  for (const [tag, key] of [
+    ["w:b", "bold"], ["w:i", "italic"], ["w:strike", "strike"], ["w:caps", "caps"], ["w:smallCaps", "smallCaps"],
+  ]) {
+    const el = firstChild(rPr, tag)
+    if (el) out[key] = toggleOn(el)
+  }
+  const u = firstChild(rPr, "w:u")
+  if (u) out.underline = attr(u, "w:val") !== "none"
+  const color = firstChild(rPr, "w:color")
+  if (color && attr(color, "w:val") && attr(color, "w:val") !== "auto") out.color = String(attr(color, "w:val")).toUpperCase()
+  const sz = firstChild(rPr, "w:sz") ?? firstChild(rPr, "w:szCs")
+  if (sz && attr(sz, "w:val") !== null) out.sizePt = round2(Number(attr(sz, "w:val")) / 2)
+  const rFonts = firstChild(rPr, "w:rFonts")
+  if (rFonts) {
+    const font = attr(rFonts, "w:eastAsia") || attr(rFonts, "w:ascii") || attr(rFonts, "w:hAnsi")
+    if (font) out.font = font
+  }
+  const hl = firstChild(rPr, "w:highlight")
+  if (hl && attr(hl, "w:val")) out.highlight = attr(hl, "w:val")
+  const va = firstChild(rPr, "w:vertAlign")
+  if (va && attr(va, "w:val")) out.vertAlign = attr(va, "w:val")
+  const shd = firstChild(rPr, "w:shd")
+  if (shd && attr(shd, "w:fill") && attr(shd, "w:fill") !== "auto") out.shading = String(attr(shd, "w:fill")).toUpperCase()
+  const rStyle = firstChild(rPr, "w:rStyle")
+  if (rStyle && attr(rStyle, "w:val")) out.style = attr(rStyle, "w:val")
+  return Object.keys(out).length ? out : null
+}
+
+/** Map of styleId -> style info (name, type, basedOn, link, parsed pPr/rPr, ...) from word/styles.xml. */
 export function readStyles(pkg) {
   const map = new Map()
   if (!pkg.has("word/styles.xml")) return map
@@ -315,11 +411,25 @@ export function readStyles(pkg) {
     if (!id) continue
     const nameEl = firstChild(style, "w:name")
     const basedEl = firstChild(style, "w:basedOn")
+    const nextEl = firstChild(style, "w:next")
+    const linkEl = firstChild(style, "w:link")
+    const uiPriorityEl = firstChild(style, "w:uiPriority")
+    const customStyle = Boolean(firstChild(style, "w:customStyle"))
+    const defaultAttr = style.getAttribute("w:default")
     map.set(id, {
       id,
       type: style.getAttribute("w:type") || "paragraph",
       name: nameEl ? nameEl.getAttribute("w:val") : id,
       basedOn: basedEl ? basedEl.getAttribute("w:val") : null,
+      next: nextEl ? nextEl.getAttribute("w:val") : null,
+      link: linkEl ? linkEl.getAttribute("w:val") : null,
+      default: defaultAttr === "1" || defaultAttr === "true",
+      customStyle,
+      builtIn: !customStyle,
+      uiPriority: uiPriorityEl ? Number(uiPriorityEl.getAttribute("w:val")) : null,
+      qFormat: Boolean(firstChild(style, "w:qFormat")),
+      pPr: readStyleParagraphProps(firstChild(style, "w:pPr")),
+      rPr: readStyleRunProps(firstChild(style, "w:rPr")),
       element: style,
     })
   }

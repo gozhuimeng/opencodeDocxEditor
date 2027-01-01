@@ -3,7 +3,7 @@ import { Plugin } from "@opencode/plugin";
 
 // src/constants.js
 var PLUGIN_ID = "opencode-docx-editor";
-var PLUGIN_VERSION = "0.1.0";
+var PLUGIN_VERSION = "0.1.1";
 var NS = {
   w: "http://schemas.openxmlformats.org/wordprocessingml/2006/main",
   r: "http://schemas.openxmlformats.org/officeDocument/2006/relationships",
@@ -323,6 +323,30 @@ var ORDER = {
     "lvlJc",
     "pPr",
     "rPr"
+  ],
+  style: [
+    "name",
+    "aliases",
+    "basedOn",
+    "next",
+    "link",
+    "autoRedefine",
+    "hidden",
+    "uiPriority",
+    "semiHidden",
+    "unhideWhenUsed",
+    "qFormat",
+    "locked",
+    "personal",
+    "personalCompose",
+    "personalReply",
+    "rsid",
+    "pPr",
+    "rPr",
+    "tblPr",
+    "trPr",
+    "tcPr",
+    "tblStylePr"
   ]
 };
 var DEFAULT_CONTENT_WIDTH_TWIPS = 11906 - 1800 * 2;
@@ -1031,6 +1055,8 @@ function readPageSetup(sectPr) {
   } : null;
   const cols = firstChild(sectPr, "w:cols");
   const typeEl = firstChild(sectPr, "w:type");
+  const pgNumType = firstChild(sectPr, "w:pgNumType");
+  const startAttr = pgNumType ? attr(pgNumType, "w:start") : null;
   return {
     size: size ? {
       name: matchPageSizeName(size.w, size.h),
@@ -1041,8 +1067,123 @@ function readPageSetup(sectPr) {
     margins,
     columns: cols ? Number(attr(cols, "w:num") ?? 1) : 1,
     breakType: attr(typeEl, "w:val") ?? "nextPage",
-    titlePage: Boolean(firstChild(sectPr, "w:titlePg"))
+    titlePage: Boolean(firstChild(sectPr, "w:titlePg")),
+    pageNumbering: {
+      explicit: Boolean(pgNumType),
+      format: pgNumType ? attr(pgNumType, "w:fmt") ?? "decimal" : "decimal",
+      start: startAttr !== null && startAttr !== void 0 && startAttr !== "" ? Number(startAttr) : null
+    }
   };
+}
+var PAGE_NUMBER_FORMATS = [
+  "decimal",
+  "decimalZero",
+  "upperRoman",
+  "lowerRoman",
+  "upperLetter",
+  "lowerLetter",
+  "ordinal",
+  "cardinalText",
+  "ordinalText",
+  "hex",
+  "chicago",
+  "ideographDigital",
+  "japaneseCounting",
+  "aiueo",
+  "iroha",
+  "decimalFullWidth",
+  "decimalHalfWidth",
+  "japaneseLegal",
+  "japaneseDigitalTenThousand",
+  "decimalEnclosedCircle",
+  "decimalFullWidth2",
+  "aiueoFullWidth",
+  "irohaFullWidth",
+  "bullet",
+  "ganada",
+  "chosung",
+  "decimalEnclosedFullstop",
+  "decimalEnclosedParen",
+  "decimalEnclosedCircleChinese",
+  "ideographEnclosedCircle",
+  "ideographTraditional",
+  "ideographZodiac",
+  "ideographZodiacTraditional",
+  "taiwaneseCounting",
+  "ideographLegalTraditional",
+  "taiwaneseCountingThousand",
+  "taiwaneseDigital",
+  "chineseCounting",
+  "chineseLegalSimplified",
+  "chineseCountingThousand",
+  "koreanDigital",
+  "koreanCounting",
+  "koreanLegal",
+  "koreanDigital2",
+  "vietnameseCounting",
+  "russianLower",
+  "russianUpper",
+  "none",
+  "numberInDash",
+  "hebrew1",
+  "hebrew2",
+  "arabicAlpha",
+  "arabicAbjad",
+  "hindiVowels",
+  "hindiConsonants",
+  "hindiNumbers",
+  "hindiCounting",
+  "thaiLetters",
+  "thaiNumbers",
+  "thaiCounting",
+  "bahtText",
+  "dollarText"
+];
+var PAGE_NUMBER_FORMAT_SET = new Set(PAGE_NUMBER_FORMATS);
+function applyPageNumberingToSectPr(doc, sectPr, opts = {}) {
+  const existing = firstChild(sectPr, "w:pgNumType");
+  if (opts.clear === true) {
+    if (existing) sectPr.removeChild(existing);
+    return sectPr;
+  }
+  const hasStart = opts.start !== void 0;
+  const hasFormat = opts.format !== void 0;
+  if (!hasStart && !hasFormat) {
+    throw new DocxError("Page numbering options need start, format or clear=true.", { code: "EARGS" });
+  }
+  let start = null;
+  if (hasStart && opts.start !== null) {
+    const n = Number(opts.start);
+    if (!Number.isInteger(n) || n < 0 || n > 32767) {
+      throw new DocxError(`Invalid page number start "${opts.start}". Use an integer between 0 and 32767 (or null to remove it).`, {
+        code: "EARGS"
+      });
+    }
+    start = n;
+  }
+  let format = null;
+  if (hasFormat && opts.format !== null) {
+    const fmt = String(opts.format);
+    if (!PAGE_NUMBER_FORMAT_SET.has(fmt)) {
+      throw new DocxError(
+        `Invalid page number format "${fmt}". Common values: decimal, lowerRoman, upperRoman, lowerLetter, upperLetter, chineseCounting, chineseCountingThousand.`,
+        { code: "EARGS" }
+      );
+    }
+    format = fmt;
+  }
+  if (!existing && start === null && format === null) return sectPr;
+  const pgNumType = existing ?? insertOrdered(sectPr, doc.createElement("w:pgNumType"), ORDER.sectPr);
+  if (hasStart) {
+    if (start === null) pgNumType.removeAttribute("w:start");
+    else pgNumType.setAttribute("w:start", String(start));
+  }
+  if (hasFormat) {
+    if (format === null) pgNumType.removeAttribute("w:fmt");
+    else pgNumType.setAttribute("w:fmt", format);
+  }
+  if (pgNumType.attributes.length === 0) sectPr.removeChild(pgNumType);
+  return sectPr;
 }
 function getContentWidthTwips(sectPr) {
   const size = getPageSizeTwips(sectPr);
@@ -1080,10 +1221,22 @@ function normalizeColor(value) {
   if (/^[0-9a-fA-F]{3}$/.test(c)) return c.split("").map((ch) => ch + ch).join("").toUpperCase();
   return null;
 }
+function removeIfEmpty(parent, node) {
+  if (!node || node.parentNode !== parent) return;
+  if ((node.attributes?.length ?? 0) === 0 && childElements(node).length === 0) parent.removeChild(node);
+}
+function removeChildTag(parent, qname) {
+  const node = firstChild(parent, qname);
+  if (node) parent.removeChild(node);
+}
 function applyRunFormat(doc, rPr, fmt = {}) {
   const setToggle = (name, value) => {
     if (value === void 0) return;
     const existing = firstChild(rPr, `w:${name}`);
+    if (value === null) {
+      if (existing) rPr.removeChild(existing);
+      return;
+    }
     if (value === true) {
       ensureChild(rPr, `w:${name}`, ORDER.rPr);
     } else if (value === false) {
@@ -1097,60 +1250,87 @@ function applyRunFormat(doc, rPr, fmt = {}) {
   setToggle("i", fmt.italic);
   setToggle("strike", fmt.strike);
   if (fmt.underline !== void 0) {
-    const node = ensureChild(rPr, "w:u", ORDER.rPr);
-    if (fmt.underline === false) node.setAttribute("w:val", "none");
-    else if (typeof fmt.underline === "string") node.setAttribute("w:val", fmt.underline);
-    else node.setAttribute("w:val", "single");
+    if (fmt.underline === null) removeChildTag(rPr, "w:u");
+    else {
+      const node = ensureChild(rPr, "w:u", ORDER.rPr);
+      if (fmt.underline === false) node.setAttribute("w:val", "none");
+      else if (typeof fmt.underline === "string") node.setAttribute("w:val", fmt.underline);
+      else node.setAttribute("w:val", "single");
+    }
   }
   if (fmt.color !== void 0) {
-    const color = normalizeColor(fmt.color);
-    if (!color) throw new DocxError(`Invalid color "${fmt.color}". Use a hex value like "FF0000".`, { code: "ECOLOR" });
-    ensureChild(rPr, "w:color", ORDER.rPr).setAttribute("w:val", color);
+    if (fmt.color === null) removeChildTag(rPr, "w:color");
+    else {
+      const color = normalizeColor(fmt.color);
+      if (!color) throw new DocxError(`Invalid color "${fmt.color}". Use a hex value like "FF0000".`, { code: "ECOLOR" });
+      ensureChild(rPr, "w:color", ORDER.rPr).setAttribute("w:val", color);
+    }
   }
   if (fmt.highlight !== void 0) {
-    const node = ensureChild(rPr, "w:highlight", ORDER.rPr);
-    if (!HIGHLIGHT_COLORS.has(fmt.highlight)) {
-      throw new DocxError(`Invalid highlight color "${fmt.highlight}".`, { code: "ECOLOR" });
-    }
-    node.setAttribute("w:val", fmt.highlight);
-  }
-  if (fmt.size !== void 0 && fmt.size !== null) {
-    const halfPoints = Math.round(Number(fmt.size) * 2);
-    if (!Number.isFinite(halfPoints) || halfPoints <= 0) throw new DocxError(`Invalid font size "${fmt.size}".`, { code: "EFONT" });
-    ensureChild(rPr, "w:sz", ORDER.rPr).setAttribute("w:val", String(halfPoints));
-    ensureChild(rPr, "w:szCs", ORDER.rPr).setAttribute("w:val", String(halfPoints));
-  }
-  if (fmt.font !== void 0 && fmt.font !== null) {
-    const rFonts = ensureChild(rPr, "w:rFonts", ORDER.rPr);
-    if (typeof fmt.font === "string") {
-      rFonts.setAttribute("w:ascii", fmt.font);
-      rFonts.setAttribute("w:hAnsi", fmt.font);
-      rFonts.setAttribute("w:eastAsia", fmt.font);
-      rFonts.setAttribute("w:cs", fmt.font);
-    } else if (typeof fmt.font === "object") {
-      if (fmt.font.ascii) rFonts.setAttribute("w:ascii", fmt.font.ascii);
-      if (fmt.font.hAnsi) rFonts.setAttribute("w:hAnsi", fmt.font.hAnsi);
-      if (fmt.font.eastAsia) rFonts.setAttribute("w:eastAsia", fmt.font.eastAsia);
-      if (fmt.font.cs) rFonts.setAttribute("w:cs", fmt.font.cs);
+    if (fmt.highlight === null) removeChildTag(rPr, "w:highlight");
+    else {
+      const node = ensureChild(rPr, "w:highlight", ORDER.rPr);
+      if (!HIGHLIGHT_COLORS.has(fmt.highlight)) {
+        throw new DocxError(`Invalid highlight color "${fmt.highlight}".`, { code: "ECOLOR" });
+      }
+      node.setAttribute("w:val", fmt.highlight);
     }
   }
-  if (fmt.superscript === true) ensureChild(rPr, "w:vertAlign", ORDER.rPr).setAttribute("w:val", "superscript");
-  if (fmt.subscript === true) ensureChild(rPr, "w:vertAlign", ORDER.rPr).setAttribute("w:val", "subscript");
+  if (fmt.size !== void 0) {
+    if (fmt.size === null) {
+      removeChildTag(rPr, "w:sz");
+      removeChildTag(rPr, "w:szCs");
+    } else {
+      const halfPoints = Math.round(Number(fmt.size) * 2);
+      if (!Number.isFinite(halfPoints) || halfPoints <= 0) throw new DocxError(`Invalid font size "${fmt.size}".`, { code: "EFONT" });
+      ensureChild(rPr, "w:sz", ORDER.rPr).setAttribute("w:val", String(halfPoints));
+      ensureChild(rPr, "w:szCs", ORDER.rPr).setAttribute("w:val", String(halfPoints));
+    }
+  }
+  if (fmt.font !== void 0) {
+    if (fmt.font === null) {
+      removeChildTag(rPr, "w:rFonts");
+    } else {
+      const rFonts = ensureChild(rPr, "w:rFonts", ORDER.rPr);
+      if (typeof fmt.font === "string") {
+        rFonts.setAttribute("w:ascii", fmt.font);
+        rFonts.setAttribute("w:hAnsi", fmt.font);
+        rFonts.setAttribute("w:eastAsia", fmt.font);
+        rFonts.setAttribute("w:cs", fmt.font);
+      } else if (fmt.font && typeof fmt.font === "object") {
+        for (const key of ["ascii", "hAnsi", "eastAsia", "cs"]) {
+          if (fmt.font[key] === void 0) continue;
+          if (fmt.font[key] === null) rFonts.removeAttribute(`w:${key}`);
+          else rFonts.setAttribute(`w:${key}`, fmt.font[key]);
+        }
+      }
+      removeIfEmpty(rPr, rFonts);
+    }
+  }
+  if (fmt.superscript === null) removeChildTag(rPr, "w:vertAlign");
+  else if (fmt.superscript === true) ensureChild(rPr, "w:vertAlign", ORDER.rPr).setAttribute("w:val", "superscript");
+  if (fmt.subscript === null) removeChildTag(rPr, "w:vertAlign");
+  else if (fmt.subscript === true) ensureChild(rPr, "w:vertAlign", ORDER.rPr).setAttribute("w:val", "subscript");
   if (fmt.vertAlign !== void 0) {
     if (fmt.vertAlign === null || fmt.vertAlign === false) {
-      const node = firstChild(rPr, "w:vertAlign");
-      if (node) rPr.removeChild(node);
+      removeChildTag(rPr, "w:vertAlign");
     } else {
       ensureChild(rPr, "w:vertAlign", ORDER.rPr).setAttribute("w:val", String(fmt.vertAlign));
     }
   }
-  if (fmt.shading) {
-    const shd = ensureChild(rPr, "w:shd", ORDER.rPr);
-    shd.setAttribute("w:val", "clear");
-    shd.setAttribute("w:color", "auto");
-    shd.setAttribute("w:fill", normalizeColor(fmt.shading) ?? "F2F2F2");
+  if (fmt.shading !== void 0) {
+    if (fmt.shading === null || fmt.shading === false) removeChildTag(rPr, "w:shd");
+    else if (fmt.shading) {
+      const shd = ensureChild(rPr, "w:shd", ORDER.rPr);
+      shd.setAttribute("w:val", "clear");
+      shd.setAttribute("w:color", "auto");
+      shd.setAttribute("w:fill", normalizeColor(fmt.shading) ?? "F2F2F2");
+    }
   }
-  if (fmt.style) ensureChild(rPr, "w:rStyle", ORDER.rPr).setAttribute("w:val", fmt.style);
+  if (fmt.style !== void 0) {
+    if (fmt.style === null) removeChildTag(rPr, "w:rStyle");
+    else ensureChild(rPr, "w:rStyle", ORDER.rPr).setAttribute("w:val", fmt.style);
+  }
   return rPr;
 }
 function makeRun(doc, text, fmt = {}, opts = {}) {
@@ -1210,88 +1390,155 @@ var ALIGN_MAP = {
   distribute: "distribute"
 };
 function applyParagraphProps(doc, pPr, opts = {}) {
-  if (opts.style) ensureChild(pPr, "w:pStyle", ORDER.pPr).setAttribute("w:val", String(opts.style));
-  if (opts.keepNext !== void 0) {
-    if (opts.keepNext) ensureChild(pPr, "w:keepNext", ORDER.pPr);
-    else firstChild(pPr, "w:keepNext")?.parentNode?.removeChild(firstChild(pPr, "w:keepNext"));
+  if (opts.style !== void 0) {
+    if (opts.style === null || opts.style === false) removeChildTag(pPr, "w:pStyle");
+    else ensureChild(pPr, "w:pStyle", ORDER.pPr).setAttribute("w:val", String(opts.style));
   }
-  if (opts.keepLines !== void 0) {
-    if (opts.keepLines) ensureChild(pPr, "w:keepLines", ORDER.pPr);
-    else firstChild(pPr, "w:keepLines")?.parentNode?.removeChild(firstChild(pPr, "w:keepLines"));
-  }
-  if (opts.pageBreakBefore !== void 0) {
-    if (opts.pageBreakBefore) ensureChild(pPr, "w:pageBreakBefore", ORDER.pPr);
-    else firstChild(pPr, "w:pageBreakBefore")?.parentNode?.removeChild(firstChild(pPr, "w:pageBreakBefore"));
-  }
-  if (opts.numPr) {
-    const numPr = ensureChild(pPr, "w:numPr", ORDER.pPr);
-    for (const c of childElements(numPr)) numPr.removeChild(c);
-    numPr.appendChild(el(doc, "w:ilvl", { "w:val": String(opts.numPr.level ?? 0) }));
-    numPr.appendChild(el(doc, "w:numId", { "w:val": String(opts.numPr.numId) }));
-  }
-  if (opts.borderBottom) {
-    const pBdr = ensureChild(pPr, "w:pBdr", ORDER.pPr);
-    const old = firstChild(pBdr, "w:bottom");
-    if (old) pBdr.removeChild(old);
-    const b = opts.borderBottom;
-    pBdr.appendChild(
-      el(doc, "w:bottom", {
-        "w:val": b.val ?? "single",
-        "w:sz": String(b.sz ?? 6),
-        "w:space": String(b.space ?? 1),
-        "w:color": b.color ?? "auto"
-      })
-    );
-    const top = firstChild(pBdr, "w:top");
-    if (top) pBdr.insertBefore(top, firstChild(pBdr, "w:left") ?? pBdr.firstChild);
-  }
-  if (opts.shading) {
-    const shd = ensureChild(pPr, "w:shd", ORDER.pPr);
-    shd.setAttribute("w:val", "clear");
-    shd.setAttribute("w:color", "auto");
-    shd.setAttribute("w:fill", String(opts.shading).replace(/^#/, "").toUpperCase());
-  }
-  if (opts.spacing && typeof opts.spacing === "object") {
-    const spacing = ensureChild(pPr, "w:spacing", ORDER.pPr);
-    const s = opts.spacing;
-    if (s.before !== void 0) spacing.setAttribute("w:before", String(Math.round(Number(s.before) * 20)));
-    if (s.after !== void 0) spacing.setAttribute("w:after", String(Math.round(Number(s.after) * 20)));
-    if (s.line !== void 0) {
-      spacing.setAttribute("w:line", String(Math.round(Number(s.line) * 240)));
-      spacing.setAttribute("w:lineRule", s.lineRule ?? "auto");
+  const setParagraphToggle = (tag, value) => {
+    if (value === void 0) return;
+    const existing = firstChild(pPr, tag);
+    if (value === null || value === false) {
+      if (existing) pPr.removeChild(existing);
+    } else if (value) {
+      ensureChild(pPr, tag, ORDER.pPr);
     }
-    if (s.linePt !== void 0) {
-      spacing.setAttribute("w:line", String(Math.round(Number(s.linePt) * 20)));
-      spacing.setAttribute("w:lineRule", "exact");
-    }
-    if (s.beforeLines !== void 0) spacing.setAttribute("w:beforeLines", String(Math.round(Number(s.beforeLines) * 100)));
-    if (s.afterLines !== void 0) spacing.setAttribute("w:afterLines", String(Math.round(Number(s.afterLines) * 100)));
-  }
-  if (opts.indent && typeof opts.indent === "object") {
-    const ind = ensureChild(pPr, "w:ind", ORDER.pPr);
-    const i = opts.indent;
-    const setLen = (key, value) => {
-      if (value === void 0) return;
-      ind.setAttribute(`w:${key}`, String(parseLengthToTwips(value, "cm")));
-    };
-    setLen("left", i.left);
-    setLen("right", i.right);
-    if (i.firstLine !== void 0) {
-      setLen("firstLine", i.firstLine);
-      ind.removeAttribute("w:hanging");
-    }
-    if (i.hanging !== void 0) {
-      setLen("hanging", i.hanging);
-      ind.removeAttribute("w:firstLine");
+  };
+  setParagraphToggle("w:keepNext", opts.keepNext);
+  setParagraphToggle("w:keepLines", opts.keepLines);
+  setParagraphToggle("w:pageBreakBefore", opts.pageBreakBefore);
+  if (opts.numPr !== void 0) {
+    if (opts.numPr === null || opts.numPr === false) removeChildTag(pPr, "w:numPr");
+    else if (opts.numPr && typeof opts.numPr === "object") {
+      const numPr = ensureChild(pPr, "w:numPr", ORDER.pPr);
+      for (const c of childElements(numPr)) numPr.removeChild(c);
+      numPr.appendChild(el(doc, "w:ilvl", { "w:val": String(opts.numPr.level ?? 0) }));
+      numPr.appendChild(el(doc, "w:numId", { "w:val": String(opts.numPr.numId) }));
     }
   }
-  if (opts.align) {
-    const mapped = ALIGN_MAP[String(opts.align).toLowerCase()];
-    if (!mapped) throw new DocxError(`Invalid alignment "${opts.align}". Use left, center, right, justify.`, { code: "EALIGN" });
-    ensureChild(pPr, "w:jc", ORDER.pPr).setAttribute("w:val", mapped);
+  if (opts.borderBottom !== void 0) {
+    if (opts.borderBottom === null || opts.borderBottom === false) {
+      const pBdr = firstChild(pPr, "w:pBdr");
+      const bottom = pBdr ? firstChild(pBdr, "w:bottom") : null;
+      if (bottom) pBdr.removeChild(bottom);
+      if (pBdr) removeIfEmpty(pPr, pBdr);
+    } else if (opts.borderBottom) {
+      const pBdr = ensureChild(pPr, "w:pBdr", ORDER.pPr);
+      const old = firstChild(pBdr, "w:bottom");
+      if (old) pBdr.removeChild(old);
+      const b = opts.borderBottom;
+      pBdr.appendChild(
+        el(doc, "w:bottom", {
+          "w:val": b.val ?? "single",
+          "w:sz": String(b.sz ?? 6),
+          "w:space": String(b.space ?? 1),
+          "w:color": b.color ?? "auto"
+        })
+      );
+      const top = firstChild(pBdr, "w:top");
+      if (top) pBdr.insertBefore(top, firstChild(pBdr, "w:left") ?? pBdr.firstChild);
+    }
+  }
+  if (opts.shading !== void 0) {
+    if (opts.shading === null || opts.shading === false) removeChildTag(pPr, "w:shd");
+    else if (opts.shading) {
+      const shd = ensureChild(pPr, "w:shd", ORDER.pPr);
+      shd.setAttribute("w:val", "clear");
+      shd.setAttribute("w:color", "auto");
+      shd.setAttribute("w:fill", String(opts.shading).replace(/^#/, "").toUpperCase());
+    }
+  }
+  if (opts.spacing !== void 0) {
+    if (opts.spacing === null || opts.spacing === false) {
+      removeChildTag(pPr, "w:spacing");
+    } else if (opts.spacing && typeof opts.spacing === "object") {
+      const spacing = ensureChild(pPr, "w:spacing", ORDER.pPr);
+      const s = opts.spacing;
+      const setAttr = (name, value, transform) => {
+        if (value === void 0) return;
+        if (value === null) spacing.removeAttribute(`w:${name}`);
+        else spacing.setAttribute(`w:${name}`, transform(value));
+      };
+      setAttr("before", s.before, (v) => String(Math.round(Number(v) * 20)));
+      setAttr("after", s.after, (v) => String(Math.round(Number(v) * 20)));
+      setAttr("beforeLines", s.beforeLines, (v) => String(Math.round(Number(v) * 100)));
+      setAttr("afterLines", s.afterLines, (v) => String(Math.round(Number(v) * 100)));
+      if (s.line !== void 0) {
+        if (s.line === null) {
+          spacing.removeAttribute("w:line");
+          spacing.removeAttribute("w:lineRule");
+        } else {
+          spacing.setAttribute("w:line", String(Math.round(Number(s.line) * 240)));
+          if (s.lineRule === null) spacing.removeAttribute("w:lineRule");
+          else spacing.setAttribute("w:lineRule", s.lineRule ?? "auto");
+        }
+      } else if (s.lineRule !== void 0) {
+        if (s.lineRule === null) spacing.removeAttribute("w:lineRule");
+        else spacing.setAttribute("w:lineRule", String(s.lineRule));
+      }
+      if (s.linePt !== void 0) {
+        if (s.linePt === null) {
+          spacing.removeAttribute("w:line");
+          spacing.removeAttribute("w:lineRule");
+        } else {
+          spacing.setAttribute("w:line", String(Math.round(Number(s.linePt) * 20)));
+          spacing.setAttribute("w:lineRule", "exact");
+        }
+      }
+      removeIfEmpty(pPr, spacing);
+    }
+  }
+  if (opts.indent !== void 0) {
+    if (opts.indent === null || opts.indent === false) {
+      removeChildTag(pPr, "w:ind");
+    } else if (opts.indent && typeof opts.indent === "object") {
+      const ind = ensureChild(pPr, "w:ind", ORDER.pPr);
+      const i = opts.indent;
+      const setLen = (key, value) => {
+        if (value === void 0) return;
+        if (value === null) {
+          ind.removeAttribute(`w:${key}`);
+          return;
+        }
+        ind.setAttribute(`w:${key}`, String(parseLengthToTwips(value, "cm")));
+      };
+      setLen("left", i.left);
+      setLen("right", i.right);
+      if (i.firstLine !== void 0) {
+        if (i.firstLine === null) ind.removeAttribute("w:firstLine");
+        else {
+          setLen("firstLine", i.firstLine);
+          ind.removeAttribute("w:hanging");
+        }
+      }
+      if (i.hanging !== void 0) {
+        if (i.hanging === null) ind.removeAttribute("w:hanging");
+        else {
+          setLen("hanging", i.hanging);
+          ind.removeAttribute("w:firstLine");
+        }
+      }
+      removeIfEmpty(pPr, ind);
+    }
+  }
+  if (opts.align !== void 0) {
+    if (opts.align === null || opts.align === false) {
+      removeChildTag(pPr, "w:jc");
+    } else {
+      const mapped = ALIGN_MAP[String(opts.align).toLowerCase()];
+      if (!mapped) throw new DocxError(`Invalid alignment "${opts.align}". Use left, center, right, justify.`, { code: "EALIGN" });
+      ensureChild(pPr, "w:jc", ORDER.pPr).setAttribute("w:val", mapped);
+    }
   }
   if (opts.outlineLevel !== void 0) {
-    ensureChild(pPr, "w:outlineLvl", ORDER.pPr).setAttribute("w:val", String(opts.outlineLevel));
+    if (opts.outlineLevel === null) {
+      removeChildTag(pPr, "w:outlineLvl");
+    } else {
+      const level = Number(opts.outlineLevel);
+      if (!Number.isInteger(level) || level < 0 || level > 8) {
+        throw new DocxError(`Invalid outlineLevel "${opts.outlineLevel}". Use an integer 0-8 (0 = Heading 1).`, { code: "EARGS" });
+      }
+      ensureChild(pPr, "w:outlineLvl", ORDER.pPr).setAttribute("w:val", String(level));
+    }
   }
   return pPr;
 }
@@ -3287,6 +3534,19 @@ async function renderBlock(block, ctx) {
 }
 
 // src/core/ooxml/extras.js
+function ensureStylesPart(pkg) {
+  const existingRel = pkg.findRelSync("word/document.xml", (r) => r.type === REL.styles);
+  let part = "word/styles.xml";
+  if (existingRel) {
+    const resolved = pkg.resolveRelTarget("word/document.xml", existingRel);
+    if (resolved) part = resolved;
+  }
+  if (pkg.has(part)) return { part, doc: pkg.xml(part) };
+  const doc = pkg.ensureXml(part, "w:styles", COMMON_XMLNS);
+  if (!existingRel) pkg.addRelSync("word/document.xml", { type: REL.styles, target: part.replace(/^word\//, "") });
+  pkg.ensureOverride(`/${part}`, CT.styles);
+  return { part, doc };
+}
 function ensureCommentsPart(pkg) {
   const existingRel = pkg.findRelSync("word/document.xml", (r) => r.type === REL.comments);
   if (existingRel) {
@@ -3743,6 +4003,99 @@ function paragraphStyleId(p) {
   const pStyle = pPr ? firstChild(pPr, "w:pStyle") : null;
   return pStyle ? pStyle.getAttribute("w:val") : null;
 }
+function toggleOn(node) {
+  if (!node) return false;
+  const v = attr(node, "w:val");
+  return v === null || !["0", "false", "off"].includes(String(v).toLowerCase());
+}
+function round2(n) {
+  return Math.round(n * 100) / 100;
+}
+function readStyleParagraphProps(pPr) {
+  if (!pPr) return null;
+  const out = {};
+  const jc = firstChild(pPr, "w:jc");
+  if (jc) out.align = attr(jc, "w:val");
+  const outline = firstChild(pPr, "w:outlineLvl");
+  if (outline) {
+    const v = Number(attr(outline, "w:val"));
+    if (Number.isFinite(v)) out.outlineLevel = v;
+  }
+  for (const [tag, key] of [["w:keepNext", "keepNext"], ["w:keepLines", "keepLines"], ["w:pageBreakBefore", "pageBreakBefore"]]) {
+    const el2 = firstChild(pPr, tag);
+    if (el2) out[key] = toggleOn(el2);
+  }
+  const spacingEl = firstChild(pPr, "w:spacing");
+  if (spacingEl) {
+    const spacing = {};
+    const before = attr(spacingEl, "w:before");
+    if (before !== null) spacing.beforePt = round2(Number(before) / 20);
+    const after = attr(spacingEl, "w:after");
+    if (after !== null) spacing.afterPt = round2(Number(after) / 20);
+    const beforeLines = attr(spacingEl, "w:beforeLines");
+    if (beforeLines !== null) spacing.beforeLines = round2(Number(beforeLines) / 100);
+    const afterLines = attr(spacingEl, "w:afterLines");
+    if (afterLines !== null) spacing.afterLines = round2(Number(afterLines) / 100);
+    const line = attr(spacingEl, "w:line");
+    const lineRule = attr(spacingEl, "w:lineRule");
+    if (line !== null) {
+      if (lineRule && lineRule !== "auto") {
+        spacing.linePt = round2(Number(line) / 20);
+        spacing.lineRule = lineRule;
+      } else {
+        spacing.line = round2(Number(line) / 240);
+        spacing.lineRule = "auto";
+      }
+    } else if (lineRule !== null) {
+      spacing.lineRule = lineRule;
+    }
+    if (Object.keys(spacing).length) out.spacing = spacing;
+  }
+  const indEl = firstChild(pPr, "w:ind");
+  if (indEl) {
+    const indent = {};
+    for (const [key, outKey] of [["left", "leftCm"], ["right", "rightCm"], ["firstLine", "firstLineCm"], ["hanging", "hangingCm"]]) {
+      const raw = attr(indEl, `w:${key}`);
+      if (raw !== null) indent[outKey] = twipsToCm(Number(raw));
+    }
+    if (Object.keys(indent).length) out.indent = indent;
+  }
+  return Object.keys(out).length ? out : null;
+}
+function readStyleRunProps(rPr) {
+  if (!rPr) return null;
+  const out = {};
+  for (const [tag, key] of [
+    ["w:b", "bold"],
+    ["w:i", "italic"],
+    ["w:strike", "strike"],
+    ["w:caps", "caps"],
+    ["w:smallCaps", "smallCaps"]
+  ]) {
+    const el2 = firstChild(rPr, tag);
+    if (el2) out[key] = toggleOn(el2);
+  }
+  const u = firstChild(rPr, "w:u");
+  if (u) out.underline = attr(u, "w:val") !== "none";
+  const color = firstChild(rPr, "w:color");
+  if (color && attr(color, "w:val") && attr(color, "w:val") !== "auto") out.color = String(attr(color, "w:val")).toUpperCase();
+  const sz = firstChild(rPr, "w:sz") ?? firstChild(rPr, "w:szCs");
+  if (sz && attr(sz, "w:val") !== null) out.sizePt = round2(Number(attr(sz, "w:val")) / 2);
+  const rFonts = firstChild(rPr, "w:rFonts");
+  if (rFonts) {
+    const font = attr(rFonts, "w:eastAsia") || attr(rFonts, "w:ascii") || attr(rFonts, "w:hAnsi");
+    if (font) out.font = font;
+  }
+  const hl = firstChild(rPr, "w:highlight");
+  if (hl && attr(hl, "w:val")) out.highlight = attr(hl, "w:val");
+  const va = firstChild(rPr, "w:vertAlign");
+  if (va && attr(va, "w:val")) out.vertAlign = attr(va, "w:val");
+  const shd = firstChild(rPr, "w:shd");
+  if (shd && attr(shd, "w:fill") && attr(shd, "w:fill") !== "auto") out.shading = String(attr(shd, "w:fill")).toUpperCase();
+  const rStyle = firstChild(rPr, "w:rStyle");
+  if (rStyle && attr(rStyle, "w:val")) out.style = attr(rStyle, "w:val");
+  return Object.keys(out).length ? out : null;
+}
 function readStyles(pkg) {
   const map = /* @__PURE__ */ new Map();
   if (!pkg.has("word/styles.xml")) return map;
@@ -3752,11 +4105,25 @@ function readStyles(pkg) {
     if (!id) continue;
     const nameEl = firstChild(style, "w:name");
     const basedEl = firstChild(style, "w:basedOn");
+    const nextEl = firstChild(style, "w:next");
+    const linkEl = firstChild(style, "w:link");
+    const uiPriorityEl = firstChild(style, "w:uiPriority");
+    const customStyle = Boolean(firstChild(style, "w:customStyle"));
+    const defaultAttr = style.getAttribute("w:default");
     map.set(id, {
       id,
       type: style.getAttribute("w:type") || "paragraph",
       name: nameEl ? nameEl.getAttribute("w:val") : id,
       basedOn: basedEl ? basedEl.getAttribute("w:val") : null,
+      next: nextEl ? nextEl.getAttribute("w:val") : null,
+      link: linkEl ? linkEl.getAttribute("w:val") : null,
+      default: defaultAttr === "1" || defaultAttr === "true",
+      customStyle,
+      builtIn: !customStyle,
+      uiPriority: uiPriorityEl ? Number(uiPriorityEl.getAttribute("w:val")) : null,
+      qFormat: Boolean(firstChild(style, "w:qFormat")),
+      pPr: readStyleParagraphProps(firstChild(style, "w:pPr")),
+      rPr: readStyleRunProps(firstChild(style, "w:rPr")),
       element: style
     });
   }
@@ -3772,840 +4139,6 @@ function styleChain(styles, styleId) {
     cur = s.basedOn;
   }
   return chain;
-}
-
-// src/core/ops.js
-var RUN_FORMAT_KEYS = ["bold", "italic", "underline", "strike", "color", "size", "font", "highlight", "superscript", "subscript", "clear"];
-function pickRunFormat(input) {
-  const out = {};
-  if (!input || typeof input !== "object") return out;
-  for (const key of RUN_FORMAT_KEYS) {
-    if (input[key] !== void 0) out[key] = input[key];
-  }
-  if (input.underlineStyle !== void 0) out.underline = input.underlineStyle;
-  return out;
-}
-function runFormatFromRun(run) {
-  const fmt = pickRunFormat(run);
-  if (run.code) {
-    fmt.font = "Consolas";
-    fmt.size = 10;
-    fmt.shading = "F2F2F2";
-    fmt.color = "1F3864";
-  }
-  if (run.style) fmt.style = run.style;
-  return fmt;
-}
-function ensurePPr(p) {
-  const doc = p.ownerDocument;
-  let pPr = firstChild(p, "w:pPr");
-  if (!pPr) {
-    pPr = doc.createElement("w:pPr");
-    p.insertBefore(pPr, p.firstChild);
-  }
-  return pPr;
-}
-function resolveParagraph(model, index) {
-  const block = model.blockAt(index);
-  if (block.tagName !== "w:p") {
-    const kind = block.tagName === "w:tbl" ? "a table" : "not a paragraph";
-    throw new DocxError(`Block ${index} is ${kind}; this operation requires a paragraph block.`, {
-      code: "EINDEX",
-      hint: "Use docx_read to find paragraph block numbers (labels starting with P, H1..H6, List, Title, Quote)."
-    });
-  }
-  return block;
-}
-function bodyParagraphs(model) {
-  return Array.from(model.doc.documentElement.getElementsByTagName("w:p"));
-}
-function blockContext(model, baseDir) {
-  return {
-    pkg: model.pkg,
-    doc: model.doc,
-    partPath: "word/document.xml",
-    baseDir,
-    maxWidthTwips: getContentWidthTwips(model.bodySectPr() ?? createDefaultSectPr(model.doc))
-  };
-}
-async function structuredRunsToNodes(runs, ctx, baseFmt = {}) {
-  const doc = ctx.doc;
-  const nodes = [];
-  for (const raw of runs ?? []) {
-    if (raw === null || raw === void 0) continue;
-    if (typeof raw === "string") {
-      nodes.push(makeRun(doc, raw, baseFmt));
-      continue;
-    }
-    if (typeof raw !== "object") continue;
-    if (raw.type === "break") {
-      nodes.push(makeRun(doc, "\n", baseFmt));
-      continue;
-    }
-    if (raw.type === "field") {
-      nodes.push(...makeFieldRuns(doc, String(raw.instr ?? "PAGE"), String(raw.placeholder ?? "1"), { ...baseFmt, ...runFormatFromRun(raw) }));
-      continue;
-    }
-    const fmt = { ...baseFmt, ...runFormatFromRun(raw) };
-    const text = String(raw.text ?? raw.t ?? "");
-    const run = makeRun(doc, text, fmt);
-    if (raw.href !== void 0 || raw.anchor !== void 0) {
-      const rPr = firstChild(run, "w:rPr") ?? insertOrdered(run, doc.createElement("w:rPr"), []);
-      if (!firstChild(rPr, "w:rStyle") && !raw.style) {
-        applyRunFormat(doc, rPr, { style: "Hyperlink" });
-      }
-      nodes.push(makeHyperlink(doc, ctx.pkg, ctx.partPath, { href: raw.href, anchor: raw.anchor }, [run]));
-    } else {
-      nodes.push(run);
-    }
-  }
-  return nodes;
-}
-function paragraphPropOptions(op) {
-  const props = {};
-  if (op.style !== void 0) props.style = op.style;
-  if (op.align !== void 0) props.align = op.align;
-  if (op.spacing !== void 0) props.spacing = op.spacing;
-  if (op.indent !== void 0) props.indent = op.indent;
-  if (op.pageBreakBefore !== void 0) props.pageBreakBefore = Boolean(op.pageBreakBefore);
-  if (op.keepNext !== void 0) props.keepNext = Boolean(op.keepNext);
-  if (op.keepLines !== void 0) props.keepLines = Boolean(op.keepLines);
-  if (op.borderBottom !== void 0) props.borderBottom = op.borderBottom;
-  if (op.shading !== void 0) props.shading = op.shading;
-  return props;
-}
-function applyParagraphPropRemovals(doc, pPr, op) {
-  if (op.borderBottom === null || op.borderBottom === false) {
-    const pBdr = firstChild(pPr, "w:pBdr");
-    const bottom = pBdr ? firstChild(pBdr, "w:bottom") : null;
-    if (bottom) pBdr.removeChild(bottom);
-    if (pBdr && childElements(pBdr).length === 0) pPr.removeChild(pBdr);
-  }
-  if (op.shading === null || op.shading === false) {
-    const shd = firstChild(pPr, "w:shd");
-    if (shd) pPr.removeChild(shd);
-  }
-}
-async function inlineContentToRuns(op, ctx, baseFmt) {
-  const doc = ctx.doc;
-  if (Array.isArray(op.runs)) {
-    return structuredRunsToNodes(op.runs, ctx, baseFmt);
-  }
-  if (typeof op.markdown === "string") {
-    if (op.markdown.trim() === "") return [];
-    const tokens = parseInline(op.markdown.replace(/\r\n?/g, "\n"));
-    return tokensToNodes(tokens, { ...ctx, extraMarks: baseFmt });
-  }
-  if (typeof op.text === "string") {
-    if (op.text === "") return [];
-    return [makeRun(doc, op.text, baseFmt)];
-  }
-  return null;
-}
-function insertElements(model, elements, index) {
-  const firstIndex = model.insertElements(elements, index);
-  return { firstIndex, inserted: elements.length };
-}
-function setSectPrType(doc, sectPr, type) {
-  const allowed = /* @__PURE__ */ new Set(["nextPage", "continuous", "evenPage", "oddPage", "nextColumn"]);
-  if (!allowed.has(type)) {
-    throw new DocxError(`Invalid section break type "${type}". Use nextPage, continuous, evenPage, oddPage or nextColumn.`, {
-      code: "EARGS"
-    });
-  }
-  const existing = firstChild(sectPr, "w:type");
-  if (existing) existing.setAttribute("w:val", type);
-  else insertOrdered(sectPr, el(doc, "w:type", { "w:val": type }), ORDER.sectPr);
-}
-function tableRows(tbl) {
-  return childElements(tbl).filter((c) => c.tagName === "w:tr");
-}
-function rowCells(tr) {
-  return childElements(tr).filter((c) => c.tagName === "w:tc");
-}
-function tableColWidths(tbl) {
-  const grid = firstChild(tbl, "w:tblGrid");
-  if (grid) {
-    const widths = childElements(grid).filter((c) => c.tagName === "w:gridCol").map((c) => Number(attr(c, "w:w") ?? 0)).filter((n) => n > 0);
-    if (widths.length) return widths;
-  }
-  const firstRow = tableRows(tbl)[0];
-  if (!firstRow) return [];
-  return rowCells(firstRow).map((tc) => {
-    const tcPr = firstChild(tc, "w:tcPr");
-    const tcW = tcPr ? firstChild(tcPr, "w:tcW") : null;
-    return Number(tcW ? attr(tcW, "w:w") : 0) || 2e3;
-  });
-}
-async function buildTableRow(doc, values, { colWidths, header, aligns }, ctx) {
-  const tr = doc.createElement("w:tr");
-  insertOrdered(tr, doc.createElement("w:trPr"), []);
-  for (let colIndex = 0; colIndex < values.length; colIndex += 1) {
-    const raw = values[colIndex];
-    const tc = doc.createElement("w:tc");
-    const tcPr = insertOrdered(tc, doc.createElement("w:tcPr"), []);
-    const tcW = ensureChild(tcPr, "w:tcW", ORDER.tcPr);
-    tcW.setAttribute("w:w", String(colWidths[colIndex] ?? colWidths[colWidths.length - 1] ?? 2e3));
-    tcW.setAttribute("w:type", "dxa");
-    if (header) {
-      const shd = ensureChild(tcPr, "w:shd", ORDER.tcPr);
-      shd.setAttribute("w:val", "clear");
-      shd.setAttribute("w:color", "auto");
-      shd.setAttribute("w:fill", "E8EDF5");
-    }
-    ensureChild(tcPr, "w:vAlign", ORDER.tcPr).setAttribute("w:val", "center");
-    const content = raw && typeof raw === "object" ? raw.markdown ?? raw.text ?? "" : String(raw ?? "");
-    const tokens = parseInline(String(content).replace(/\r\n?/g, "\n"));
-    const runs = await tokensToNodes(tokens, { ...ctx, extraMarks: header ? { bold: true } : {} });
-    const align = raw && typeof raw === "object" && raw.align || aligns?.[colIndex] || "left";
-    tc.appendChild(makeCellParagraph(doc, runs, { align, header }));
-    tr.appendChild(tc);
-  }
-  return tr;
-}
-async function opInsertMarkdown(model, op, env) {
-  const markdown = String(op.markdown ?? "");
-  if (!markdown.trim()) throw new DocxError("insert_markdown requires non-empty markdown.", { code: "EARGS" });
-  const ctx = blockContext(model, env.baseDir);
-  const blocks = parseMarkdown(markdown);
-  const elements = await renderBlocks(blocks, ctx);
-  if (op.style) {
-    for (const node of elements) {
-      if (node.tagName !== "w:p") continue;
-      const pPr = ensurePPr(node);
-      const pStyle = firstChild(pPr, "w:pStyle");
-      if (!pStyle) ensureChild(pPr, "w:pStyle", ORDER.pPr).setAttribute("w:val", String(op.style));
-    }
-  }
-  const info = insertElements(model, elements, op.index);
-  return { ...info, firstIndex: info.firstIndex };
-}
-async function opInsertHeading(model, op, env) {
-  const level = Number(op.level);
-  if (!Number.isInteger(level) || level < 1 || level > 6) {
-    throw new DocxError(`insert_heading requires level 1..6 (got ${JSON.stringify(op.level)}).`, { code: "EARGS" });
-  }
-  const ctx = blockContext(model, env.baseDir);
-  const tokens = parseInline(String(op.text ?? ""));
-  const elements = await renderBlocks([{ type: "heading", level, tokens }], ctx);
-  return insertElements(model, elements, op.index);
-}
-async function opInsertParagraph(model, op, env) {
-  const doc = model.doc;
-  const ctx = blockContext(model, env.baseDir);
-  const baseFmt = pickRunFormat(op);
-  let runs = await inlineContentToRuns(op, ctx, baseFmt);
-  if (runs === null) runs = [];
-  const props = { style: op.style, align: op.align, spacing: op.spacing, indent: op.indent };
-  if (op.bullet === true) {
-    if (!props.style) props.style = "ListParagraph";
-    props.numPr = { numId: allocateListNum(model.pkg, { ordered: false }), level: Number(op.level ?? 0) };
-  } else if (op.numbered === true) {
-    if (!props.style) props.style = "ListParagraph";
-    props.numPr = { numId: allocateListNum(model.pkg, { ordered: true, start: Number(op.start ?? 1) }), level: Number(op.level ?? 0) };
-  }
-  const p = makeParagraph(doc, props, runs);
-  return insertElements(model, [p], op.index);
-}
-async function opUpdateParagraph(model, op, env) {
-  const p = resolveParagraph(model, op.index);
-  const doc = model.doc;
-  const ctx = blockContext(model, env.baseDir);
-  const baseFmt = pickRunFormat(op);
-  const hasContent = op.text !== void 0 || op.markdown !== void 0 || Array.isArray(op.runs);
-  if (hasContent) {
-    const runs = await inlineContentToRuns(op, ctx, baseFmt) ?? [];
-    for (const c of childElements(p)) {
-      if (c.tagName !== "w:pPr") p.removeChild(c);
-    }
-    for (const r of runs) p.appendChild(r);
-  }
-  const props = paragraphPropOptions(op);
-  if (Object.keys(props).length > 0 || op.borderBottom === null || op.shading === null) {
-    const pPr = ensurePPr(p);
-    const { borderBottom, ...rest } = props;
-    applyParagraphProps(doc, pPr, rest);
-    if (borderBottom) applyParagraphProps(doc, pPr, { borderBottom });
-    applyParagraphPropRemovals(doc, pPr, op);
-  }
-  return { index: op.index };
-}
-async function opDeleteBlock(model, op) {
-  const count = op.count === void 0 ? 1 : Math.max(1, Math.floor(Number(op.count)));
-  const removed = model.removeBlocks(op.index, count);
-  return { removed, firstIndex: op.index };
-}
-async function opReplaceText(model, op, env) {
-  if (op.find === void 0 && op.regex === void 0) {
-    throw new DocxError("replace_text requires 'find' (plain text) or 'regex'.", { code: "EARGS" });
-  }
-  if (op.replace === void 0 || op.replace === null) {
-    throw new DocxError("replace_text requires 'replace' (use an empty string to delete the match).", { code: "EARGS" });
-  }
-  const targets = op.index !== void 0 && op.index !== null ? [resolveParagraph(model, op.index)] : bodyParagraphs(model);
-  let replaced = 0;
-  let tracked = 0;
-  for (const p of targets) {
-    const { text } = collectTextRuns(p);
-    if (!text) continue;
-    let ranges = findMatchRanges(text, {
-      find: op.find,
-      regex: op.regex,
-      matchCase: op.matchCase !== false,
-      all: op.all !== false
-    });
-    if (op.occurrence !== void 0 && op.occurrence !== null) {
-      const idx = Math.max(1, Math.floor(Number(op.occurrence)));
-      ranges = ranges.slice(idx - 1, idx);
-    }
-    if (!ranges.length) continue;
-    for (const range of [...ranges].reverse()) {
-      const replacement = expandReplacement(op, range);
-      const res = replaceRangeInParagraph(p, range.start, range.end, replacement, {
-        trackChanges: op.trackChanges === true,
-        author: op.author,
-        date: op.date,
-        nextId: env.nextRevId
-      });
-      replaced += res.changed;
-      if (res.tracked) tracked += 1;
-    }
-  }
-  return { replaced, tracked, message: replaced === 0 ? "No match found; nothing changed." : void 0 };
-}
-function expandReplacement(op, range) {
-  const template = String(op.replace ?? "");
-  if (op.regex === void 0) return template;
-  return template.replace(/\$(\$|\d{1,2})/g, (m, g) => {
-    if (g === "$") return "$";
-    const value = range.groups?.[Number(g)];
-    return value === void 0 ? "" : value;
-  });
-}
-async function opFormatText(model, op, env) {
-  const formatting = pickRunFormat(op.formatting ?? {});
-  if (Object.keys(formatting).length === 0) {
-    throw new DocxError(`format_text requires a non-empty 'formatting' object (e.g. {bold:true,color:"FF0000"}).`, {
-      code: "EARGS"
-    });
-  }
-  const targets = op.index !== void 0 && op.index !== null ? [resolveParagraph(model, op.index)] : bodyParagraphs(model);
-  const hasQuery = op.find !== void 0 || op.regex !== void 0;
-  let touched = 0;
-  for (const p of targets) {
-    if (!hasQuery) {
-      touched += formatRangeInParagraph(p, 0, 0, formatting, { whole: true });
-      continue;
-    }
-    const { text } = collectTextRuns(p);
-    if (!text) continue;
-    let ranges = findMatchRanges(text, {
-      find: op.find,
-      regex: op.regex,
-      matchCase: op.matchCase !== false,
-      all: op.all !== false
-    });
-    if (op.occurrence !== void 0 && op.occurrence !== null) {
-      const idx = Math.max(1, Math.floor(Number(op.occurrence)));
-      ranges = ranges.slice(idx - 1, idx);
-    }
-    for (const range of [...ranges].reverse()) {
-      touched += formatRangeInParagraph(p, range.start, range.end, formatting);
-    }
-  }
-  return { paragraphsTouched: touched, message: touched === 0 ? "No matching text found; nothing changed." : void 0 };
-}
-async function opSetParagraphStyle(model, op, env) {
-  const p = resolveParagraph(model, op.index);
-  const pPr = ensurePPr(p);
-  const props = paragraphPropOptions(op);
-  const { borderBottom, ...rest } = props;
-  applyParagraphProps(model.doc, pPr, rest);
-  if (borderBottom) applyParagraphProps(model.doc, pPr, { borderBottom });
-  applyParagraphPropRemovals(model.doc, pPr, op);
-  return { index: op.index };
-}
-async function opInsertTable(model, op, env) {
-  const rows = op.rows;
-  if (!Array.isArray(rows) || rows.length === 0 || !rows.every((r) => Array.isArray(r))) {
-    throw new DocxError("insert_table requires 'rows' as a 2D array of cell strings (rows[0] is the header when header is true).", {
-      code: "EARGS"
-    });
-  }
-  const colCount = Math.max(1, ...rows.map((r) => r.length));
-  const ctx = blockContext(model, env.baseDir);
-  const totalWidth = ctx.maxWidthTwips;
-  let colWidthsTwips;
-  if (Array.isArray(op.columnWidths) && op.columnWidths.length === colCount) {
-    colWidthsTwips = op.columnWidths.map((w) => parseLengthToTwips(w, "cm"));
-  } else {
-    colWidthsTwips = Array.from({ length: colCount }, () => Math.floor(totalWidth / colCount));
-  }
-  const header = op.header !== false;
-  const colAligns = Array.isArray(op.alignments) ? op.alignments : null;
-  const tableRowsData = [];
-  for (let r = 0; r < rows.length; r += 1) {
-    const isHeader = header && r === 0;
-    const cells = [];
-    for (let c = 0; c < colCount; c += 1) {
-      const raw = rows[r][c];
-      let content = "";
-      let align = colAligns?.[c] ?? op.align ?? "left";
-      if (typeof raw === "string") content = raw;
-      else if (raw && typeof raw === "object") {
-        content = raw.markdown ?? raw.text ?? "";
-        if (raw.align) align = raw.align;
-      }
-      const tokens = parseInline(String(content).replace(/\r\n?/g, "\n"));
-      const runs = await tokensToNodes(tokens, { ...ctx, extraMarks: isHeader ? { bold: true } : {} });
-      cells.push({ paragraphs: [makeCellParagraph(ctx.doc, runs, { align, header: isHeader })] });
-    }
-    tableRowsData.push(cells);
-  }
-  const tbl = makeTable(ctx.doc, {
-    rows: tableRowsData,
-    header,
-    style: op.style || "TableGrid",
-    colWidthsTwips,
-    totalWidthTwips: totalWidth,
-    align: op.align === "center" || op.align === "right" ? op.align : void 0,
-    headerShading: op.headerShading !== false
-  });
-  return insertElements(model, [tbl], op.index);
-}
-async function opUpdateTableCell(model, op, env) {
-  const tbl = model.blockAt(op.index);
-  if (tbl.tagName !== "w:tbl") throw new DocxError(`Block ${op.index} is not a table.`, { code: "EINDEX" });
-  const rows = tableRows(tbl);
-  const row = Number(op.row);
-  const col = Number(op.col);
-  if (!Number.isInteger(row) || row < 1 || row > rows.length) {
-    throw new DocxError(`Row ${op.row} is out of range (table has ${rows.length} rows, 1-based).`, { code: "EINDEX" });
-  }
-  const cells = rowCells(rows[row - 1]);
-  if (!Number.isInteger(col) || col < 1 || col > cells.length) {
-    throw new DocxError(`Column ${op.col} is out of range (row ${row} has ${cells.length} cells, 1-based).`, { code: "EINDEX" });
-  }
-  const tc = cells[col - 1];
-  const ctx = blockContext(model, env.baseDir);
-  const content = op.markdown ?? op.text ?? "";
-  const tokens = parseInline(String(content).replace(/\r\n?/g, "\n"));
-  const runs = await tokensToNodes(tokens, ctx);
-  for (const c of childElements(tc)) if (c.tagName !== "w:tcPr") tc.removeChild(c);
-  tc.appendChild(makeCellParagraph(ctx.doc, runs, {}));
-  return { index: op.index, row, col };
-}
-async function opAddTableRow(model, op, env) {
-  const tbl = model.blockAt(op.index);
-  if (tbl.tagName !== "w:tbl") throw new DocxError(`Block ${op.index} is not a table.`, { code: "EINDEX" });
-  if (!Array.isArray(op.values)) throw new DocxError("add_table_row requires 'values' (array of cell strings).", { code: "EARGS" });
-  const ctx = blockContext(model, env.baseDir);
-  const rows = tableRows(tbl);
-  const colWidths = tableColWidths(tbl);
-  const aligns = Array.isArray(op.alignments) ? op.alignments : null;
-  const tr = await buildTableRow(ctx.doc, op.values, { colWidths, header: false, aligns }, ctx);
-  if (op.position !== void 0 && op.position !== null) {
-    const pos = Number(op.position);
-    if (!Number.isInteger(pos) || pos < 1 || pos > rows.length) {
-      throw new DocxError(`Row position ${op.position} is out of range (table has ${rows.length} rows).`, { code: "EINDEX" });
-    }
-    tbl.insertBefore(tr, rows[pos - 1]);
-    return { index: op.index, addedAtRow: pos };
-  }
-  tbl.appendChild(tr);
-  return { index: op.index, addedAtRow: rows.length + 1 };
-}
-async function opDeleteTableRow(model, op) {
-  const tbl = model.blockAt(op.index);
-  if (tbl.tagName !== "w:tbl") throw new DocxError(`Block ${op.index} is not a table.`, { code: "EINDEX" });
-  const rows = tableRows(tbl);
-  const row = Number(op.row);
-  if (!Number.isInteger(row) || row < 1 || row > rows.length) {
-    throw new DocxError(`Row ${op.row} is out of range (table has ${rows.length} rows, 1-based).`, { code: "EINDEX" });
-  }
-  if (rows.length === 1) {
-    model.removeBlocks(op.index, 1);
-    return { index: op.index, removedTable: true, message: "Removed the whole table because its last row was deleted." };
-  }
-  tbl.removeChild(rows[row - 1]);
-  return { index: op.index, removedRow: row };
-}
-async function opMergeTableCells(model, op) {
-  const doc = model.doc;
-  const tbl = model.blockAt(op.index);
-  if (tbl.tagName !== "w:tbl") throw new DocxError(`Block ${op.index} is not a table.`, { code: "EINDEX" });
-  const rows = tableRows(tbl);
-  const rowSpan = op.rowSpan === void 0 ? 1 : Math.floor(Number(op.rowSpan));
-  const colSpan = op.colSpan === void 0 ? 1 : Math.floor(Number(op.colSpan));
-  const r0 = Number(op.row) - 1;
-  const c0 = Number(op.col) - 1;
-  if (!Number.isInteger(r0) || r0 < 0 || r0 >= rows.length) throw new DocxError(`Row ${op.row} is out of range.`, { code: "EINDEX" });
-  if (!Number.isInteger(c0) || c0 < 0) throw new DocxError(`Column ${op.col} is invalid.`, { code: "EINDEX" });
-  if (rowSpan < 1 || colSpan < 1 || r0 + rowSpan > rows.length) {
-    throw new DocxError(`Merge range row=${op.row}, rowSpan=${rowSpan} exceeds the table.`, { code: "EINDEX" });
-  }
-  const topCells = rowCells(rows[r0]);
-  if (c0 + colSpan > topCells.length) throw new DocxError(`Merge range col=${op.col}, colSpan=${colSpan} exceeds the row width.`, { code: "EINDEX" });
-  if (rowSpan === 1 && colSpan === 1) return { index: op.index, message: "Nothing to merge." };
-  const topLeft = topCells[c0];
-  const topLeftTcPr = firstChild(topLeft, "w:tcPr") ?? insertOrdered(topLeft, doc.createElement("w:tcPr"), []);
-  const absorbParagraphs = (tc) => {
-    const paras = childElements(tc).filter((c) => c.tagName === "w:p");
-    for (const p of paras) {
-      const hasContent = childElements(p).some((c) => c.tagName !== "w:pPr");
-      if (hasContent) topLeft.appendChild(p);
-    }
-  };
-  for (let c = c0 + 1; c < c0 + colSpan; c += 1) {
-    absorbParagraphs(topCells[c]);
-    topCells[c].parentNode.removeChild(topCells[c]);
-  }
-  if (colSpan > 1) {
-    ensureChild(topLeftTcPr, "w:gridSpan", ORDER.tcPr).setAttribute("w:val", String(colSpan));
-  }
-  if (rowSpan > 1) {
-    const vMerge = ensureChild(topLeftTcPr, "w:vMerge", ORDER.tcPr);
-    vMerge.setAttribute("w:val", "restart");
-    for (let r = r0 + 1; r < r0 + rowSpan; r += 1) {
-      const cells = rowCells(rows[r]);
-      if (c0 + colSpan > cells.length) {
-        throw new DocxError(`Merge range col=${op.col}, colSpan=${colSpan} exceeds row ${r + 1} width.`, { code: "EINDEX" });
-      }
-      const cell = cells[c0];
-      const tcPr = firstChild(cell, "w:tcPr") ?? insertOrdered(cell, doc.createElement("w:tcPr"), []);
-      absorbParagraphs(cell);
-      for (const c of childElements(cell)) if (c.tagName !== "w:tcPr") cell.removeChild(c);
-      cell.appendChild(doc.createElement("w:p"));
-      const gs = ensureChild(tcPr, "w:gridSpan", ORDER.tcPr);
-      gs.setAttribute("w:val", String(colSpan));
-      const vm = ensureChild(tcPr, "w:vMerge", ORDER.tcPr);
-      vm.removeAttribute("w:val");
-      for (let c = c0 + 1; c < c0 + colSpan; c += 1) {
-        absorbParagraphs(cells[c]);
-        cells[c].parentNode.removeChild(cells[c]);
-      }
-    }
-  }
-  if (!firstChild(topLeft, "w:p")) topLeft.appendChild(doc.createElement("w:p"));
-  return { index: op.index, merged: { row: op.row, col: op.col, rowSpan, colSpan } };
-}
-async function opInsertImage(model, op, env) {
-  const ctx = blockContext(model, env.baseDir);
-  const loaded = await loadImage(op.image ?? op.path, env.baseDir);
-  const widthCm = op.width !== void 0 ? parseLengthToCm(op.width, "cm") : void 0;
-  const heightCm = op.height !== void 0 ? parseLengthToCm(op.height, "cm") : void 0;
-  const run = makeImageRun(model.pkg, model.doc, "word/document.xml", {
-    buffer: loaded.buffer,
-    ext: loaded.ext,
-    widthCm,
-    heightCm,
-    alt: op.alt || loaded.name,
-    name: loaded.name,
-    maxWidthTwips: ctx.maxWidthTwips
-  });
-  const p = makeParagraph(model.doc, { align: op.align || "center", spacing: { before: 4, after: 4 } }, [run]);
-  return insertElements(model, [p], op.index);
-}
-async function opInsertPageBreak(model, op) {
-  const p = makeParagraph(model.doc, {}, [makePageBreakRun(model.doc)]);
-  return insertElements(model, [p], op.index);
-}
-async function opInsertSection(model, op, env) {
-  const doc = model.doc;
-  if (op.index === void 0 || op.index === null || op.index === "end") {
-    throw new DocxError("insert_section requires 'index' (the block where the new section starts).", { code: "EARGS" });
-  }
-  model.blockAt(op.index);
-  const originalSectPr = model.ensureBodySectPr();
-  const newSectPr = originalSectPr.cloneNode(true);
-  const prevSectPr = originalSectPr.cloneNode(true);
-  setSectPrType(doc, newSectPr, op.type || "nextPage");
-  if (op.page) applyPageSetupToSectPr(doc, newSectPr, op.page);
-  const breakParagraph = makeSectionBreakParagraph(doc, prevSectPr);
-  model.insertElements([breakParagraph], op.index);
-  model.body.replaceChild(newSectPr, originalSectPr);
-  const sections = model.sections();
-  return { sections: sections.length, newSection: sections.length, breakParagraphIndex: op.index };
-}
-async function opSetPageSetup(model, op) {
-  const sections = model.resolveSections(op.section, { defaultAll: true });
-  const page = {};
-  if (op.size !== void 0) page.size = op.size;
-  if (op.orientation !== void 0) page.orientation = op.orientation;
-  if (op.margins !== void 0) page.margins = op.margins;
-  if (Object.keys(page).length === 0) throw new DocxError("set_page_setup requires size, orientation or margins.", { code: "EARGS" });
-  for (const sec of sections) applyPageSetupToSectPr(model.doc, sec.sectPr, page);
-  return { sectionsUpdated: sections.map((s) => s.index) };
-}
-async function opSetHeaderFooter(model, op, env, kind) {
-  const res = await setHeaderFooter(model, {
-    kind,
-    content: op.content ?? "",
-    type: op.type,
-    section: op.section,
-    baseDir: env.baseDir
-  });
-  return { kind, part: res.part, cleared: res.cleared };
-}
-async function opInsertToc(model, op, env) {
-  setUpdateFields(model.pkg, true);
-  const p = makeTocParagraph(model.doc, {
-    minLevel: op.minLevel,
-    maxLevel: op.maxLevel,
-    hyperlinks: op.hyperlinks,
-    placeholder: op.placeholder
-  });
-  return insertElements(model, [p], op.index);
-}
-async function opAddBookmark(model, op, env) {
-  const p = resolveParagraph(model, op.index);
-  const doc = model.doc;
-  const name = String(op.name ?? "").trim();
-  if (!/^[A-Za-z_\u4e00-\u9fff][A-Za-z0-9_\u4e00-\u9fff-]{0,39}$/.test(name)) {
-    throw new DocxError(
-      `Invalid bookmark name "${name}". Use 1-40 characters: letters, digits, underscore, hyphen, CJK; must not start with a digit or contain spaces.`,
-      { code: "EARGS" }
-    );
-  }
-  for (const node of Array.from(doc.documentElement.getElementsByTagName("w:bookmarkStart"))) {
-    if (attr(node, "w:name") === name) throw new DocxError(`Bookmark "${name}" already exists.`, { code: "EARGS" });
-  }
-  const id = model.nextBookmarkId();
-  const start = el(doc, "w:bookmarkStart", { "w:id": String(id), "w:name": name });
-  const end = el(doc, "w:bookmarkEnd", { "w:id": String(id) });
-  const hasQuery = op.find !== void 0 || op.regex !== void 0;
-  if (hasQuery) {
-    const { text } = collectTextRuns(p);
-    const ranges = findMatchRanges(text, { find: op.find, regex: op.regex, matchCase: op.matchCase !== false, all: false });
-    if (!ranges.length) throw new DocxError(`Bookmark anchor text not found in block ${op.index}.`, { code: "ENOTFOUND" });
-    const iso = isolateRange(p, ranges[0].start, ranges[0].end);
-    if (iso.ok && iso.runs.length && iso.runs.every((r) => r.parent === iso.runs[0].parent)) {
-      const parent = iso.runs[0].parent;
-      parent.insertBefore(start, iso.runs[0].node);
-      parent.insertBefore(end, iso.runs[iso.runs.length - 1].node.nextSibling);
-      return { index: op.index, bookmark: name, id, anchored: "text" };
-    }
-  }
-  const pPr = firstChild(p, "w:pPr");
-  if (pPr) p.insertBefore(start, pPr.nextSibling);
-  else p.insertBefore(start, p.firstChild);
-  p.appendChild(end);
-  return { index: op.index, bookmark: name, id, anchored: hasQuery ? "paragraph (fallback)" : "paragraph" };
-}
-async function opAddComment(model, op, env) {
-  const p = resolveParagraph(model, op.index);
-  const doc = model.doc;
-  const text = String(op.comment ?? "").trim();
-  if (!text) throw new DocxError("add_comment requires non-empty 'comment' text.", { code: "EARGS" });
-  const pkg = model.pkg;
-  const { part, doc: cdoc } = ensureCommentsPart(pkg);
-  let maxId = -1;
-  for (const c of Array.from(cdoc.documentElement.getElementsByTagName("w:comment"))) {
-    maxId = Math.max(maxId, Number(attr(c, "w:id") ?? -1));
-  }
-  const id = maxId + 1;
-  const author = String(op.author || "opencode-docx-editor");
-  const date = op.date || (/* @__PURE__ */ new Date()).toISOString().replace(/\.\d{3}Z$/, "Z");
-  const commentEl = cdoc.createElement("w:comment");
-  commentEl.setAttribute("w:id", String(id));
-  commentEl.setAttribute("w:author", author);
-  commentEl.setAttribute("w:date", date);
-  commentEl.setAttribute("w:initials", String(op.initials || author.slice(0, 2).toUpperCase()));
-  const ctx = {
-    pkg,
-    doc: cdoc,
-    partPath: part,
-    baseDir: env.baseDir,
-    maxWidthTwips: getContentWidthTwips(model.bodySectPr() ?? createDefaultSectPr(doc))
-  };
-  const blocks = parseMarkdown(text);
-  const paras = blocks.length ? await renderBlocks(blocks, ctx) : [];
-  const pNodes = paras.filter((n) => n.tagName === "w:p");
-  if (!pNodes.length) pNodes.push(cdoc.createElement("w:p"));
-  for (const cp of pNodes) {
-    const pPr = ensurePPr(cp);
-    const pStyle = firstChild(pPr, "w:pStyle");
-    if (!pStyle) ensureChild(pPr, "w:pStyle", ORDER.pPr).setAttribute("w:val", "CommentText");
-    commentEl.appendChild(cp);
-  }
-  cdoc.documentElement.appendChild(commentEl);
-  const rangeStart = el(doc, "w:commentRangeStart", { "w:id": String(id) });
-  const rangeEnd = el(doc, "w:commentRangeEnd", { "w:id": String(id) });
-  const refRun = doc.createElement("w:r");
-  const refPr = insertOrdered(refRun, doc.createElement("w:rPr"), []);
-  ensureChild(refPr, "w:rStyle", ORDER.rPr).setAttribute("w:val", "CommentReference");
-  refRun.appendChild(el(doc, "w:commentReference", { "w:id": String(id) }));
-  const hasQuery = op.find !== void 0 || op.regex !== void 0;
-  let anchored = "paragraph";
-  if (hasQuery) {
-    const { text: ptext } = collectTextRuns(p);
-    const ranges = findMatchRanges(ptext, { find: op.find, regex: op.regex, matchCase: op.matchCase !== false, all: false });
-    if (!ranges.length) throw new DocxError(`Comment anchor text not found in block ${op.index}.`, { code: "ENOTFOUND" });
-    const iso = isolateRange(p, ranges[0].start, ranges[0].end);
-    if (iso.ok && iso.runs.length && iso.runs.every((r) => r.parent === iso.runs[0].parent)) {
-      const parent = iso.runs[0].parent;
-      parent.insertBefore(rangeStart, iso.runs[0].node);
-      const after = iso.runs[iso.runs.length - 1].node.nextSibling;
-      parent.insertBefore(rangeEnd, after);
-      parent.insertBefore(refRun, rangeEnd.nextSibling);
-      anchored = "text";
-    }
-  }
-  if (anchored === "paragraph") {
-    const pPr = firstChild(p, "w:pPr");
-    if (pPr) p.insertBefore(rangeStart, pPr.nextSibling);
-    else p.insertBefore(rangeStart, p.firstChild);
-    p.appendChild(rangeEnd);
-    p.appendChild(refRun);
-  }
-  return { index: op.index, commentId: id, anchored };
-}
-async function opAddFootnote(model, op, env) {
-  const p = resolveParagraph(model, op.index);
-  const doc = model.doc;
-  const text = String(op.footnote ?? op.text ?? "").trim();
-  if (!text) throw new DocxError("add_footnote requires non-empty 'footnote' text.", { code: "EARGS" });
-  const pkg = model.pkg;
-  const { part, doc: fdoc } = ensureFootnotesPart(pkg);
-  let maxId = 0;
-  for (const f of Array.from(fdoc.documentElement.getElementsByTagName("w:footnote"))) {
-    maxId = Math.max(maxId, Number(attr(f, "w:id") ?? 0));
-  }
-  const id = maxId + 1;
-  const footnoteEl = fdoc.createElement("w:footnote");
-  footnoteEl.setAttribute("w:id", String(id));
-  const ctx = {
-    pkg,
-    doc: fdoc,
-    partPath: part,
-    baseDir: env.baseDir,
-    maxWidthTwips: getContentWidthTwips(model.bodySectPr() ?? createDefaultSectPr(doc))
-  };
-  const blocks = parseMarkdown(text);
-  const rendered = blocks.length ? await renderBlocks(blocks, ctx) : [];
-  const paras = rendered.filter((n) => n.tagName === "w:p");
-  const startP = paras[0] ?? fdoc.createElement("w:p");
-  const markRun = fdoc.createElement("w:r");
-  const markPr = insertOrdered(markRun, fdoc.createElement("w:rPr"), []);
-  ensureChild(markPr, "w:rStyle", ORDER.rPr).setAttribute("w:val", "FootnoteReference");
-  markRun.appendChild(fdoc.createElement("w:footnoteRef"));
-  const startPPr = firstChild(startP, "w:pPr");
-  if (startPPr) startP.insertBefore(markRun, startPPr.nextSibling);
-  else startP.insertBefore(markRun, startP.firstChild);
-  startP.insertBefore(fdoc.createTextNode(" "), markRun.nextSibling);
-  if (!paras.length) paras.push(startP);
-  for (const fp of paras) {
-    const pPr = ensurePPr(fp);
-    const pStyle = firstChild(pPr, "w:pStyle");
-    if (!pStyle) ensureChild(pPr, "w:pStyle", ORDER.pPr).setAttribute("w:val", "FootnoteText");
-    footnoteEl.appendChild(fp);
-  }
-  fdoc.documentElement.appendChild(footnoteEl);
-  const refRun = doc.createElement("w:r");
-  const refPr = insertOrdered(refRun, doc.createElement("w:rPr"), []);
-  ensureChild(refPr, "w:rStyle", ORDER.rPr).setAttribute("w:val", "FootnoteReference");
-  refRun.appendChild(el(doc, "w:footnoteReference", { "w:id": String(id) }));
-  const hasQuery = op.find !== void 0 || op.regex !== void 0;
-  let anchored = "end of paragraph";
-  if (hasQuery) {
-    const { text: ptext } = collectTextRuns(p);
-    const ranges = findMatchRanges(ptext, { find: op.find, regex: op.regex, matchCase: op.matchCase !== false, all: false });
-    if (!ranges.length) throw new DocxError(`Footnote anchor text not found in block ${op.index}.`, { code: "ENOTFOUND" });
-    const iso = isolateRange(p, ranges[0].start, ranges[0].end);
-    if (iso.ok && iso.runs.length && iso.runs.every((r) => r.parent === iso.runs[0].parent)) {
-      const last = iso.runs[iso.runs.length - 1];
-      last.parent.insertBefore(refRun, last.node.nextSibling);
-      anchored = "after text";
-    }
-  }
-  if (anchored === "end of paragraph") p.appendChild(refRun);
-  return { index: op.index, footnoteId: id, anchored };
-}
-async function opInsertFormula(model, op, env) {
-  const doc = model.doc;
-  const display = op.display !== false;
-  let xml;
-  if (op.latex !== void 0 && op.latex !== null) {
-    xml = latexToOmmlXml(String(op.latex), display);
-  } else if (op.omml !== void 0 && op.omml !== null) {
-    const raw = String(op.omml).trim();
-    if (raw.startsWith("<m:oMathPara")) xml = raw;
-    else if (raw.startsWith("<m:oMath")) xml = display ? `<m:oMathPara><m:oMathParaPr><m:jc m:val="center"/></m:oMathParaPr>${raw}</m:oMathPara>` : raw;
-    else xml = display ? `<m:oMathPara><m:oMathParaPr><m:jc m:val="center"/></m:oMathParaPr><m:oMath>${raw}</m:oMath></m:oMathPara>` : `<m:oMath>${raw}</m:oMath>`;
-  } else {
-    throw new DocxError("insert_formula requires 'latex' (subset) or raw 'omml'.", { code: "EARGS" });
-  }
-  const p = makeParagraph(doc, {});
-  const frag = parseXmlFragment(doc, xml);
-  for (const child of Array.from(frag.childNodes)) p.appendChild(child);
-  return { ...insertElements(model, [p], op.index), format: "omml" };
-}
-async function opSetWatermark(model, op, env) {
-  const res = await setWatermark(model, { ...op, baseDir: env.baseDir });
-  return { watermark: res.text, part: res.part };
-}
-var HANDLERS = {
-  insert_markdown: opInsertMarkdown,
-  insert_heading: opInsertHeading,
-  insert_paragraph: opInsertParagraph,
-  update_paragraph: opUpdateParagraph,
-  delete_block: opDeleteBlock,
-  replace_text: opReplaceText,
-  format_text: opFormatText,
-  set_paragraph_style: opSetParagraphStyle,
-  insert_table: opInsertTable,
-  update_table_cell: opUpdateTableCell,
-  add_table_row: opAddTableRow,
-  delete_table_row: opDeleteTableRow,
-  merge_table_cells: opMergeTableCells,
-  insert_image: opInsertImage,
-  insert_page_break: opInsertPageBreak,
-  insert_section: opInsertSection,
-  set_page_setup: opSetPageSetup,
-  set_header: (model, op, env) => opSetHeaderFooter(model, op, env, "header"),
-  set_footer: (model, op, env) => opSetHeaderFooter(model, op, env, "footer"),
-  insert_toc: opInsertToc,
-  add_bookmark: opAddBookmark,
-  add_comment: opAddComment,
-  add_footnote: opAddFootnote,
-  insert_formula: opInsertFormula,
-  set_watermark: opSetWatermark
-};
-var EDIT_OP_NAMES = Object.keys(HANDLERS);
-async function applyEditOps(model, ops, options = {}) {
-  if (!Array.isArray(ops) || ops.length === 0) {
-    throw new DocxError("ops must be a non-empty array of edit operations.", { code: "EARGS" });
-  }
-  const env = { baseDir: options.baseDir || process.cwd(), nextRevId: null };
-  let nextRev = model.nextRevisionId();
-  env.nextRevId = () => {
-    const id = nextRev;
-    nextRev += 1;
-    return id;
-  };
-  const results = [];
-  for (let i = 0; i < ops.length; i += 1) {
-    const op = ops[i];
-    if (!op || typeof op !== "object" || typeof op.op !== "string") {
-      throw new DocxError(`Operation ${i + 1}: each operation must be an object with a string "op" field.`, { code: "EARGS" });
-    }
-    const handler = HANDLERS[op.op];
-    if (!handler) {
-      throw new DocxError(`Operation ${i + 1}: unknown op "${op.op}". Supported: ${EDIT_OP_NAMES.join(", ")}.`, {
-        code: "EARGS"
-      });
-    }
-    try {
-      const result = await handler(model, op, env);
-      results.push({ op: op.op, ...result });
-    } catch (error) {
-      if (error instanceof DocxError) {
-        throw new DocxError(`Operation ${i + 1} (${op.op}) failed: ${error.message}`, { code: error.code, hint: error.hint });
-      }
-      throw new DocxError(`Operation ${i + 1} (${op.op}) failed: ${error instanceof Error ? error.message : String(error)}`);
-    }
-  }
-  return results;
 }
 
 // src/core/read.js
@@ -4828,6 +4361,56 @@ function readCoreMetadata(pkg) {
     modified: text("dcterms:modified")
   };
 }
+function describeStyleSummary(style) {
+  const parts = [];
+  const r = style.rPr;
+  if (r) {
+    if (r.sizePt !== void 0) parts.push(`${r.sizePt}pt`);
+    if (r.bold === true) parts.push("bold");
+    if (r.italic === true) parts.push("italic");
+    if (r.underline === true) parts.push("underline");
+    if (r.strike === true) parts.push("strike");
+    if (r.color) parts.push(`color=${r.color}`);
+    if (r.font) parts.push(`font=${r.font}`);
+    if (r.highlight) parts.push(`highlight=${r.highlight}`);
+    if (r.vertAlign) parts.push(`vertAlign=${r.vertAlign}`);
+    if (r.shading) parts.push(`shading=${r.shading}`);
+    if (r.style) parts.push(`rStyle=${r.style}`);
+  }
+  const p = style.pPr;
+  if (p) {
+    if (p.outlineLevel !== void 0) parts.push(`outline=${p.outlineLevel}`);
+    if (p.align) parts.push(`align=${p.align}`);
+    if (p.keepNext) parts.push("keepNext");
+    if (p.keepLines) parts.push("keepLines");
+    if (p.pageBreakBefore) parts.push("pageBreakBefore");
+    if (p.spacing) {
+      const s = p.spacing;
+      const bits = [];
+      if (s.beforePt !== void 0) bits.push(`before=${s.beforePt}pt`);
+      if (s.afterPt !== void 0) bits.push(`after=${s.afterPt}pt`);
+      if (s.beforeLines !== void 0) bits.push(`beforeLines=${s.beforeLines}`);
+      if (s.afterLines !== void 0) bits.push(`afterLines=${s.afterLines}`);
+      if (s.linePt !== void 0) bits.push(`line=${s.linePt}pt(${s.lineRule})`);
+      else if (s.line !== void 0) bits.push(`line=${s.line}`);
+      if (bits.length) parts.push(`spacing ${bits.join(" ")}`);
+    }
+    if (p.indent) {
+      const i = p.indent;
+      const bits = [];
+      if (i.leftCm !== void 0) bits.push(`left=${i.leftCm}cm`);
+      if (i.rightCm !== void 0) bits.push(`right=${i.rightCm}cm`);
+      if (i.firstLineCm !== void 0) bits.push(`firstLine=${i.firstLineCm}cm`);
+      if (i.hangingCm !== void 0) bits.push(`hanging=${i.hangingCm}cm`);
+      if (bits.length) parts.push(`indent ${bits.join(" ")}`);
+    }
+  }
+  if (style.basedOn) parts.push(`basedOn=${style.basedOn}`);
+  if (style.next) parts.push(`next=${style.next}`);
+  if (style.link) parts.push(`link=${style.link}`);
+  if (style.customStyle) parts.push("custom");
+  return parts.join(", ") || "(no explicit properties)";
+}
 async function describeDocx(model, opts = {}) {
   const pkg = model.pkg;
   const doc = model.doc;
@@ -4870,6 +4453,14 @@ async function describeDocx(model, opts = {}) {
         else label = `P[${styleName}]`;
       }
       const pPr = firstChild(block, "w:pPr");
+      const breakSectPr = pPr ? firstChild(pPr, "w:sectPr") : null;
+      let breakType = null;
+      if (breakSectPr) {
+        const endingSection = sections.find((sec) => sec.endBlock === index && sec.paragraph === block);
+        const nextSection = endingSection ? sections[endingSection.index] : null;
+        const typeSource = nextSection?.sectPr ?? breakSectPr;
+        breakType = readPageSetup(typeSource)?.breakType ?? "nextPage";
+      }
       const numPr = pPr ? firstChild(pPr, "w:numPr") : null;
       let listInfo = "";
       if (numPr) {
@@ -4882,7 +4473,15 @@ async function describeDocx(model, opts = {}) {
       }
       let text = visibleTextWithFields(block);
       const trimmed = text.replace(/\s+$/, "");
-      const displayText = trimmed.length ? trimmed.replace(/\n/g, "\\n") : "(empty)";
+      let displayText;
+      if (trimmed.length) {
+        displayText = trimmed.replace(/\n/g, "\\n");
+        if (breakType) displayText += ` [section break: ${breakType}]`;
+      } else if (breakType) {
+        displayText = `[section break: ${breakType}]`;
+      } else {
+        displayText = "(empty)";
+      }
       let line = `[${index}] ${label}${listInfo}: ${displayText}`;
       if (detail === "runs") line += `
     runs=${formatRunLine(block, relById, pkg)}`;
@@ -4911,7 +4510,15 @@ async function describeDocx(model, opts = {}) {
       const sizeStr = size ? `${size.name ? size.name + " " : ""}${size.widthCm}\xD7${size.heightCm}cm ${size.orientation}` : "unknown size";
       const m = info?.margins;
       const mStr = m ? `margins T${m.top} R${m.right} B${m.bottom} L${m.left}cm (header ${m.header}, footer ${m.footer}, gutter ${m.gutter})` : "margins unknown";
-      lines.push(`- Section ${sec.index}: ${sizeStr}, ${mStr}, blocks ${sec.startBlock}..${sec.endBlock}, break=${info?.breakType}${info?.titlePage ? ", different first page" : ""}`);
+      const pn = info?.pageNumbering;
+      let pnStr = "page numbering default";
+      if (pn?.explicit) {
+        const bits = [];
+        if (pn.start !== null) bits.push(`start=${pn.start}`);
+        bits.push(`fmt=${pn.format}`);
+        pnStr = `page numbering ${bits.join(" ")}`;
+      }
+      lines.push(`- Section ${sec.index}: ${sizeStr}, ${mStr}, blocks ${sec.startBlock}..${sec.endBlock}, break=${info?.breakType}${info?.titlePage ? ", different first page" : ""}, ${pnStr}`);
     }
   }
   if (wants("headers")) {
@@ -4988,9 +4595,23 @@ async function describeDocx(model, opts = {}) {
     }
   }
   if (include && include.has("styles")) {
-    const paraStyles = [...styles.values()].filter((s) => s.type === "paragraph").map((s) => `${s.id} (${s.name})`);
-    if (paraStyles.length) lines.push(`Paragraph styles: ${paraStyles.join(", ")}`);
-    const tableStyles = [...styles.values()].filter((s) => s.type === "table").map((s) => s.id);
+    const allStyles = [...styles.values()];
+    const paraStyles = allStyles.filter((s) => s.type === "paragraph");
+    if (paraStyles.length) {
+      lines.push(`Paragraph styles (${paraStyles.length}):`);
+      for (const style of paraStyles) {
+        const tag = style.default ? ", default" : "";
+        lines.push(`- ${style.name} (${style.id}${tag}): ${describeStyleSummary(style)}`);
+      }
+    }
+    const charStyles = allStyles.filter((s) => s.type === "character" && !s.default);
+    if (charStyles.length) {
+      lines.push(`Character styles (${charStyles.length}):`);
+      for (const style of charStyles) {
+        lines.push(`- ${style.name} (${style.id}): ${describeStyleSummary(style)}`);
+      }
+    }
+    const tableStyles = allStyles.filter((s) => s.type === "table").map((s) => s.id);
     if (tableStyles.length) lines.push(`Table styles: ${tableStyles.join(", ")}`);
   }
   return lines.join("\n");
@@ -5035,6 +4656,1453 @@ async function readLegacyDoc(filePath) {
     ...section("Text boxes", doc.getTextboxes?.())
   ];
   return lines.join("\n");
+}
+
+// src/core/ops.js
+var RUN_FORMAT_KEYS = ["bold", "italic", "underline", "strike", "color", "size", "font", "highlight", "superscript", "subscript", "clear"];
+function pickRunFormat(input) {
+  const out = {};
+  if (!input || typeof input !== "object") return out;
+  for (const key of RUN_FORMAT_KEYS) {
+    if (input[key] !== void 0) out[key] = input[key];
+  }
+  if (input.underlineStyle !== void 0) out.underline = input.underlineStyle;
+  return out;
+}
+function runFormatFromRun(run) {
+  const fmt = pickRunFormat(run);
+  if (run.code) {
+    fmt.font = "Consolas";
+    fmt.size = 10;
+    fmt.shading = "F2F2F2";
+    fmt.color = "1F3864";
+  }
+  if (run.style) fmt.style = run.style;
+  return fmt;
+}
+function ensurePPr(p) {
+  const doc = p.ownerDocument;
+  let pPr = firstChild(p, "w:pPr");
+  if (!pPr) {
+    pPr = doc.createElement("w:pPr");
+    p.insertBefore(pPr, p.firstChild);
+  }
+  return pPr;
+}
+function resolveParagraph(model, index) {
+  const block = model.blockAt(index);
+  if (block.tagName !== "w:p") {
+    const kind = block.tagName === "w:tbl" ? "a table" : "not a paragraph";
+    throw new DocxError(`Block ${index} is ${kind}; this operation requires a paragraph block.`, {
+      code: "EINDEX",
+      hint: "Use docx_read to find paragraph block numbers (labels starting with P, H1..H6, List, Title, Quote)."
+    });
+  }
+  return block;
+}
+function bodyParagraphs(model) {
+  return Array.from(model.doc.documentElement.getElementsByTagName("w:p"));
+}
+function blockContext(model, baseDir) {
+  return {
+    pkg: model.pkg,
+    doc: model.doc,
+    partPath: "word/document.xml",
+    baseDir,
+    maxWidthTwips: getContentWidthTwips(model.bodySectPr() ?? createDefaultSectPr(model.doc))
+  };
+}
+async function structuredRunsToNodes(runs, ctx, baseFmt = {}) {
+  const doc = ctx.doc;
+  const nodes = [];
+  for (const raw of runs ?? []) {
+    if (raw === null || raw === void 0) continue;
+    if (typeof raw === "string") {
+      nodes.push(makeRun(doc, raw, baseFmt));
+      continue;
+    }
+    if (typeof raw !== "object") continue;
+    if (raw.type === "break") {
+      nodes.push(makeRun(doc, "\n", baseFmt));
+      continue;
+    }
+    if (raw.type === "field") {
+      nodes.push(...makeFieldRuns(doc, String(raw.instr ?? "PAGE"), String(raw.placeholder ?? "1"), { ...baseFmt, ...runFormatFromRun(raw) }));
+      continue;
+    }
+    const fmt = { ...baseFmt, ...runFormatFromRun(raw) };
+    const text = String(raw.text ?? raw.t ?? "");
+    const run = makeRun(doc, text, fmt);
+    if (raw.href !== void 0 || raw.anchor !== void 0) {
+      const rPr = firstChild(run, "w:rPr") ?? insertOrdered(run, doc.createElement("w:rPr"), []);
+      if (!firstChild(rPr, "w:rStyle") && !raw.style) {
+        applyRunFormat(doc, rPr, { style: "Hyperlink" });
+      }
+      nodes.push(makeHyperlink(doc, ctx.pkg, ctx.partPath, { href: raw.href, anchor: raw.anchor }, [run]));
+    } else {
+      nodes.push(run);
+    }
+  }
+  return nodes;
+}
+function paragraphPropOptions(op) {
+  const props = {};
+  if (op.style !== void 0) props.style = op.style;
+  if (op.align !== void 0) props.align = op.align;
+  if (op.spacing !== void 0) props.spacing = op.spacing;
+  if (op.indent !== void 0) props.indent = op.indent;
+  if (op.outlineLevel !== void 0) props.outlineLevel = op.outlineLevel;
+  if (op.pageBreakBefore !== void 0) props.pageBreakBefore = op.pageBreakBefore === null ? null : Boolean(op.pageBreakBefore);
+  if (op.keepNext !== void 0) props.keepNext = op.keepNext === null ? null : Boolean(op.keepNext);
+  if (op.keepLines !== void 0) props.keepLines = op.keepLines === null ? null : Boolean(op.keepLines);
+  if (op.borderBottom !== void 0) props.borderBottom = op.borderBottom;
+  if (op.shading !== void 0) props.shading = op.shading;
+  return props;
+}
+function applyParagraphPropRemovals(doc, pPr, op) {
+  if (op.borderBottom === null || op.borderBottom === false) {
+    const pBdr = firstChild(pPr, "w:pBdr");
+    const bottom = pBdr ? firstChild(pBdr, "w:bottom") : null;
+    if (bottom) pBdr.removeChild(bottom);
+    if (pBdr && childElements(pBdr).length === 0) pPr.removeChild(pBdr);
+  }
+  if (op.shading === null || op.shading === false) {
+    const shd = firstChild(pPr, "w:shd");
+    if (shd) pPr.removeChild(shd);
+  }
+}
+var PARAGRAPH_PROP_ALIASES = {
+  indent: ["w:ind"],
+  spacing: ["w:spacing"],
+  jc: ["w:jc"],
+  align: ["w:jc"],
+  alignment: ["w:jc"],
+  keepnext: ["w:keepNext"],
+  keeplines: ["w:keepLines"],
+  pagebreakbefore: ["w:pageBreakBefore"],
+  numpr: ["w:numPr"],
+  list: ["w:numPr"],
+  borderbottom: ["w:pBdr"],
+  borders: ["w:pBdr"],
+  pbdr: ["w:pBdr"],
+  shading: ["w:shd"],
+  shd: ["w:shd"],
+  outlinelevel: ["w:outlineLvl"],
+  outlinelvl: ["w:outlineLvl"],
+  tabs: ["w:tabs"],
+  widowcontrol: ["w:widowControl"],
+  contextualspacing: ["w:contextualSpacing"],
+  suppresslinenumbers: ["w:suppressLineNumbers"],
+  suppressautohyphens: ["w:suppressAutoHyphens"],
+  kinsoku: ["w:kinsoku"],
+  wordwrap: ["w:wordWrap"],
+  overflowpunct: ["w:overflowPunct"],
+  toplinepunct: ["w:topLinePunct"],
+  autospacede: ["w:autoSpaceDE"],
+  autospacedn: ["w:autoSpaceDN"],
+  bidi: ["w:bidi"],
+  adjustrightind: ["w:adjustRightInd"],
+  snaptogrid: ["w:snapToGrid"],
+  framepr: ["w:framePr"],
+  frame: ["w:framePr"],
+  textdirection: ["w:textDirection"],
+  textalignment: ["w:textAlignment"],
+  mirrorindents: ["w:mirrorIndents"]
+};
+var RUN_PROP_ALIASES = {
+  bold: ["w:b", "w:bCs"],
+  b: ["w:b", "w:bCs"],
+  italic: ["w:i", "w:iCs"],
+  i: ["w:i", "w:iCs"],
+  underline: ["w:u"],
+  u: ["w:u"],
+  strike: ["w:strike"],
+  strikethrough: ["w:strike"],
+  dstrike: ["w:dstrike"],
+  color: ["w:color"],
+  size: ["w:sz", "w:szCs"],
+  fontsize: ["w:sz", "w:szCs"],
+  sz: ["w:sz", "w:szCs"],
+  font: ["w:rFonts"],
+  rfonts: ["w:rFonts"],
+  rfont: ["w:rFonts"],
+  highlight: ["w:highlight"],
+  superscript: ["w:vertAlign"],
+  subscript: ["w:vertAlign"],
+  vertalign: ["w:vertAlign"],
+  shading: ["w:shd"],
+  fill: ["w:shd"],
+  shd: ["w:shd"],
+  style: ["w:rStyle"],
+  rstyle: ["w:rStyle"],
+  caps: ["w:caps"],
+  smallcaps: ["w:smallCaps"],
+  outline: ["w:outline"],
+  shadow: ["w:shadow"],
+  emboss: ["w:emboss"],
+  imprint: ["w:imprint"],
+  noproof: ["w:noProof"],
+  vanish: ["w:vanish"],
+  webhidden: ["w:webHidden"],
+  spacing: ["w:spacing"],
+  kern: ["w:kern"],
+  position: ["w:position"],
+  rtl: ["w:rtl"],
+  cs: ["w:cs"],
+  em: ["w:em"],
+  lang: ["w:lang"],
+  effect: ["w:effect"],
+  bdr: ["w:bdr"],
+  fittext: ["w:fitText"],
+  eastasianlayout: ["w:eastAsianLayout"]
+};
+function lookupPropAliases(map, name) {
+  const raw = String(name ?? "").trim();
+  if (!raw) return null;
+  if (raw.startsWith("w:")) return [raw];
+  return map[raw.toLowerCase()] ?? null;
+}
+function resolvePropTags(map, name, kind) {
+  const tags = lookupPropAliases(map, name);
+  if (!tags) {
+    const examples = kind === "paragraph" ? "indent, spacing, align, keepNext, keepLines, pageBreakBefore, numPr, borderBottom, shading, outlineLevel" : "bold, italic, underline, strike, color, size, font, highlight, superscript, subscript, style";
+    throw new DocxError(`Unknown ${kind} property "${name}". Examples: ${examples}.`, { code: "EARGS" });
+  }
+  return tags;
+}
+function asNameList(value) {
+  if (value === void 0 || value === null) return [];
+  return Array.isArray(value) ? value : [value];
+}
+function resolveClearFormattingSpec(op) {
+  const mode = op.clearDirectFormatting;
+  if (mode === void 0 || mode === null || mode === false) return null;
+  if (mode === true) {
+    const keepPara = /* @__PURE__ */ new Set(["w:pStyle", "w:sectPr"]);
+    for (const name of asNameList(op.keepParagraphProps)) {
+      for (const tag of resolvePropTags(PARAGRAPH_PROP_ALIASES, name, "paragraph")) keepPara.add(tag);
+    }
+    const keepRun = /* @__PURE__ */ new Set(["w:rStyle"]);
+    for (const name of asNameList(op.keepRunProps)) {
+      for (const tag of resolvePropTags(RUN_PROP_ALIASES, name, "run")) keepRun.add(tag);
+    }
+    const clearRun = op.clearRunFormatting !== false;
+    return { allParagraph: true, allRun: clearRun, keepPara, keepRun, paraTags: [], runTags: [] };
+  }
+  if (Array.isArray(mode)) {
+    const paraTags = /* @__PURE__ */ new Set();
+    const runTags = /* @__PURE__ */ new Set();
+    for (const name of mode) {
+      const p = lookupPropAliases(PARAGRAPH_PROP_ALIASES, name);
+      const r = lookupPropAliases(RUN_PROP_ALIASES, name);
+      if (!p && !r) {
+        throw new DocxError(
+          `Unknown property "${name}" in clearDirectFormatting. Use paragraph properties (indent, spacing, align, keepNext, ...) or run properties (bold, italic, color, size, font, ...).`,
+          { code: "EARGS" }
+        );
+      }
+      if (p) for (const tag of p) paraTags.add(tag);
+      if (r) for (const tag of r) runTags.add(tag);
+    }
+    return { allParagraph: false, allRun: false, keepPara: /* @__PURE__ */ new Set(), keepRun: /* @__PURE__ */ new Set(), paraTags: [...paraTags], runTags: [...runTags] };
+  }
+  throw new DocxError('clearDirectFormatting must be true, false or an array of property names (e.g. ["indent","spacing","bold"]).', {
+    code: "EARGS"
+  });
+}
+function collectParagraphRuns(p) {
+  const runs = [];
+  const visit = (node) => {
+    for (const child of childElements(node)) {
+      if (child.tagName === "w:r") runs.push(child);
+      else if (child.tagName === "w:p" || child.tagName === "w:pPr" || child.tagName === "w:rPr" || child.tagName === "w:del" || child.tagName === "w:moveFrom") {
+        continue;
+      } else {
+        visit(child);
+      }
+    }
+  };
+  visit(p);
+  return runs;
+}
+function applyClearDirectFormatting(doc, p, op) {
+  const spec = resolveClearFormattingSpec(op);
+  if (!spec) return null;
+  const cleared = { paragraphProps: [], runs: 0 };
+  const pPr = firstChild(p, "w:pPr");
+  if (pPr) {
+    const removed = /* @__PURE__ */ new Set();
+    if (spec.allParagraph) {
+      for (const child of childElements(pPr)) {
+        if (spec.keepPara.has(child.tagName)) continue;
+        removed.add(child.tagName.replace(/^w:/, ""));
+        pPr.removeChild(child);
+      }
+    } else {
+      for (const tag of spec.paraTags) {
+        for (const child of childElements(pPr).filter((c) => c.tagName === tag)) {
+          removed.add(tag.replace(/^w:/, ""));
+          pPr.removeChild(child);
+        }
+      }
+    }
+    if (removed.size) cleared.paragraphProps = [...removed];
+    if ((pPr.attributes?.length ?? 0) === 0 && childElements(pPr).length === 0) p.removeChild(pPr);
+  }
+  if (spec.allRun || spec.runTags.length) {
+    let touched = 0;
+    for (const run of collectParagraphRuns(p)) {
+      const rPr = firstChild(run, "w:rPr");
+      if (!rPr) continue;
+      let removedAny = false;
+      if (spec.allRun) {
+        for (const child of childElements(rPr)) {
+          if (spec.keepRun.has(child.tagName)) continue;
+          rPr.removeChild(child);
+          removedAny = true;
+        }
+      } else {
+        for (const tag of spec.runTags) {
+          for (const child of childElements(rPr).filter((c) => c.tagName === tag)) {
+            rPr.removeChild(child);
+            removedAny = true;
+          }
+        }
+      }
+      if (!removedAny) continue;
+      touched += 1;
+      if ((rPr.attributes?.length ?? 0) === 0 && childElements(rPr).length === 0) run.removeChild(rPr);
+    }
+    cleared.runs = touched;
+  }
+  return cleared;
+}
+async function inlineContentToRuns(op, ctx, baseFmt) {
+  const doc = ctx.doc;
+  if (Array.isArray(op.runs)) {
+    return structuredRunsToNodes(op.runs, ctx, baseFmt);
+  }
+  if (typeof op.markdown === "string") {
+    if (op.markdown.trim() === "") return [];
+    const tokens = parseInline(op.markdown.replace(/\r\n?/g, "\n"));
+    return tokensToNodes(tokens, { ...ctx, extraMarks: baseFmt });
+  }
+  if (typeof op.text === "string") {
+    if (op.text === "") return [];
+    return [makeRun(doc, op.text, baseFmt)];
+  }
+  return null;
+}
+function insertElements(model, elements, index) {
+  const firstIndex = model.insertElements(elements, index);
+  return { firstIndex, inserted: elements.length };
+}
+function setSectPrType(doc, sectPr, type) {
+  const allowed = /* @__PURE__ */ new Set(["nextPage", "continuous", "evenPage", "oddPage", "nextColumn"]);
+  if (!allowed.has(type)) {
+    throw new DocxError(`Invalid section break type "${type}". Use nextPage, continuous, evenPage, oddPage or nextColumn.`, {
+      code: "EARGS"
+    });
+  }
+  const existing = firstChild(sectPr, "w:type");
+  if (existing) existing.setAttribute("w:val", type);
+  else insertOrdered(sectPr, el(doc, "w:type", { "w:val": type }), ORDER.sectPr);
+}
+function tableRows(tbl) {
+  return childElements(tbl).filter((c) => c.tagName === "w:tr");
+}
+function rowCells(tr) {
+  return childElements(tr).filter((c) => c.tagName === "w:tc");
+}
+function tableColWidths(tbl) {
+  const grid = firstChild(tbl, "w:tblGrid");
+  if (grid) {
+    const widths = childElements(grid).filter((c) => c.tagName === "w:gridCol").map((c) => Number(attr(c, "w:w") ?? 0)).filter((n) => n > 0);
+    if (widths.length) return widths;
+  }
+  const firstRow = tableRows(tbl)[0];
+  if (!firstRow) return [];
+  return rowCells(firstRow).map((tc) => {
+    const tcPr = firstChild(tc, "w:tcPr");
+    const tcW = tcPr ? firstChild(tcPr, "w:tcW") : null;
+    return Number(tcW ? attr(tcW, "w:w") : 0) || 2e3;
+  });
+}
+async function buildTableRow(doc, values, { colWidths, header, aligns }, ctx) {
+  const tr = doc.createElement("w:tr");
+  insertOrdered(tr, doc.createElement("w:trPr"), []);
+  for (let colIndex = 0; colIndex < values.length; colIndex += 1) {
+    const raw = values[colIndex];
+    const tc = doc.createElement("w:tc");
+    const tcPr = insertOrdered(tc, doc.createElement("w:tcPr"), []);
+    const tcW = ensureChild(tcPr, "w:tcW", ORDER.tcPr);
+    tcW.setAttribute("w:w", String(colWidths[colIndex] ?? colWidths[colWidths.length - 1] ?? 2e3));
+    tcW.setAttribute("w:type", "dxa");
+    if (header) {
+      const shd = ensureChild(tcPr, "w:shd", ORDER.tcPr);
+      shd.setAttribute("w:val", "clear");
+      shd.setAttribute("w:color", "auto");
+      shd.setAttribute("w:fill", "E8EDF5");
+    }
+    ensureChild(tcPr, "w:vAlign", ORDER.tcPr).setAttribute("w:val", "center");
+    const content = raw && typeof raw === "object" ? raw.markdown ?? raw.text ?? "" : String(raw ?? "");
+    const tokens = parseInline(String(content).replace(/\r\n?/g, "\n"));
+    const runs = await tokensToNodes(tokens, { ...ctx, extraMarks: header ? { bold: true } : {} });
+    const align = raw && typeof raw === "object" && raw.align || aligns?.[colIndex] || "left";
+    tc.appendChild(makeCellParagraph(doc, runs, { align, header }));
+    tr.appendChild(tc);
+  }
+  return tr;
+}
+async function opInsertMarkdown(model, op, env) {
+  const markdown = String(op.markdown ?? "");
+  if (!markdown.trim()) throw new DocxError("insert_markdown requires non-empty markdown.", { code: "EARGS" });
+  const ctx = blockContext(model, env.baseDir);
+  const blocks = parseMarkdown(markdown);
+  const elements = await renderBlocks(blocks, ctx);
+  if (op.style) {
+    for (const node of elements) {
+      if (node.tagName !== "w:p") continue;
+      const pPr = ensurePPr(node);
+      const pStyle = firstChild(pPr, "w:pStyle");
+      if (!pStyle) ensureChild(pPr, "w:pStyle", ORDER.pPr).setAttribute("w:val", String(op.style));
+    }
+  }
+  const info = insertElements(model, elements, op.index);
+  return { ...info, firstIndex: info.firstIndex };
+}
+async function opInsertHeading(model, op, env) {
+  const level = Number(op.level);
+  if (!Number.isInteger(level) || level < 1 || level > 6) {
+    throw new DocxError(`insert_heading requires level 1..6 (got ${JSON.stringify(op.level)}).`, { code: "EARGS" });
+  }
+  const ctx = blockContext(model, env.baseDir);
+  const tokens = parseInline(String(op.text ?? ""));
+  const elements = await renderBlocks([{ type: "heading", level, tokens }], ctx);
+  return insertElements(model, elements, op.index);
+}
+async function opInsertParagraph(model, op, env) {
+  const doc = model.doc;
+  const ctx = blockContext(model, env.baseDir);
+  const baseFmt = pickRunFormat(op);
+  let runs = await inlineContentToRuns(op, ctx, baseFmt);
+  if (runs === null) runs = [];
+  const props = { style: op.style, align: op.align, spacing: op.spacing, indent: op.indent, outlineLevel: op.outlineLevel };
+  if (op.bullet === true) {
+    if (!props.style) props.style = "ListParagraph";
+    props.numPr = { numId: allocateListNum(model.pkg, { ordered: false }), level: Number(op.level ?? 0) };
+  } else if (op.numbered === true) {
+    if (!props.style) props.style = "ListParagraph";
+    props.numPr = { numId: allocateListNum(model.pkg, { ordered: true, start: Number(op.start ?? 1) }), level: Number(op.level ?? 0) };
+  }
+  const p = makeParagraph(doc, props, runs);
+  return insertElements(model, [p], op.index);
+}
+async function opUpdateParagraph(model, op, env) {
+  const p = resolveParagraph(model, op.index);
+  const doc = model.doc;
+  const ctx = blockContext(model, env.baseDir);
+  const baseFmt = pickRunFormat(op);
+  const cleared = applyClearDirectFormatting(doc, p, op);
+  const hasContent = op.text !== void 0 || op.markdown !== void 0 || Array.isArray(op.runs);
+  if (hasContent) {
+    const runs = await inlineContentToRuns(op, ctx, baseFmt) ?? [];
+    for (const c of childElements(p)) {
+      if (c.tagName !== "w:pPr") p.removeChild(c);
+    }
+    for (const r of runs) p.appendChild(r);
+  }
+  const props = paragraphPropOptions(op);
+  if (Object.keys(props).length > 0 || op.borderBottom === null || op.shading === null) {
+    const pPr = ensurePPr(p);
+    const { borderBottom, ...rest } = props;
+    applyParagraphProps(doc, pPr, rest);
+    if (borderBottom) applyParagraphProps(doc, pPr, { borderBottom });
+    applyParagraphPropRemovals(doc, pPr, op);
+  }
+  return cleared ? { index: op.index, cleared } : { index: op.index };
+}
+async function opDeleteBlock(model, op) {
+  const count = op.count === void 0 ? 1 : Math.max(1, Math.floor(Number(op.count)));
+  const removed = model.removeBlocks(op.index, count);
+  return { removed, firstIndex: op.index };
+}
+async function opReplaceText(model, op, env) {
+  if (op.find === void 0 && op.regex === void 0) {
+    throw new DocxError("replace_text requires 'find' (plain text) or 'regex'.", { code: "EARGS" });
+  }
+  if (op.replace === void 0 || op.replace === null) {
+    throw new DocxError("replace_text requires 'replace' (use an empty string to delete the match).", { code: "EARGS" });
+  }
+  const targets = op.index !== void 0 && op.index !== null ? [resolveParagraph(model, op.index)] : bodyParagraphs(model);
+  let replaced = 0;
+  let tracked = 0;
+  for (const p of targets) {
+    const { text } = collectTextRuns(p);
+    if (!text) continue;
+    let ranges = findMatchRanges(text, {
+      find: op.find,
+      regex: op.regex,
+      matchCase: op.matchCase !== false,
+      all: op.all !== false
+    });
+    if (op.occurrence !== void 0 && op.occurrence !== null) {
+      const idx = Math.max(1, Math.floor(Number(op.occurrence)));
+      ranges = ranges.slice(idx - 1, idx);
+    }
+    if (!ranges.length) continue;
+    for (const range of [...ranges].reverse()) {
+      const replacement = expandReplacement(op, range);
+      const res = replaceRangeInParagraph(p, range.start, range.end, replacement, {
+        trackChanges: op.trackChanges === true,
+        author: op.author,
+        date: op.date,
+        nextId: env.nextRevId
+      });
+      replaced += res.changed;
+      if (res.tracked) tracked += 1;
+    }
+  }
+  return { replaced, tracked, message: replaced === 0 ? "No match found; nothing changed." : void 0 };
+}
+function expandReplacement(op, range) {
+  const template = String(op.replace ?? "");
+  if (op.regex === void 0) return template;
+  return template.replace(/\$(\$|\d{1,2})/g, (m, g) => {
+    if (g === "$") return "$";
+    const value = range.groups?.[Number(g)];
+    return value === void 0 ? "" : value;
+  });
+}
+async function opFormatText(model, op, env) {
+  const formatting = pickRunFormat(op.formatting ?? {});
+  if (Object.keys(formatting).length === 0) {
+    throw new DocxError(`format_text requires a non-empty 'formatting' object (e.g. {bold:true,color:"FF0000"}).`, {
+      code: "EARGS"
+    });
+  }
+  const targets = op.index !== void 0 && op.index !== null ? [resolveParagraph(model, op.index)] : bodyParagraphs(model);
+  const hasQuery = op.find !== void 0 || op.regex !== void 0;
+  let touched = 0;
+  for (const p of targets) {
+    if (!hasQuery) {
+      touched += formatRangeInParagraph(p, 0, 0, formatting, { whole: true });
+      continue;
+    }
+    const { text } = collectTextRuns(p);
+    if (!text) continue;
+    let ranges = findMatchRanges(text, {
+      find: op.find,
+      regex: op.regex,
+      matchCase: op.matchCase !== false,
+      all: op.all !== false
+    });
+    if (op.occurrence !== void 0 && op.occurrence !== null) {
+      const idx = Math.max(1, Math.floor(Number(op.occurrence)));
+      ranges = ranges.slice(idx - 1, idx);
+    }
+    for (const range of [...ranges].reverse()) {
+      touched += formatRangeInParagraph(p, range.start, range.end, formatting);
+    }
+  }
+  return { paragraphsTouched: touched, message: touched === 0 ? "No matching text found; nothing changed." : void 0 };
+}
+var STYLE_TYPES = /* @__PURE__ */ new Set(["paragraph", "character", "table", "numbering"]);
+var STYLE_PARA_KEY_MAP = {
+  align: "align",
+  alignment: "align",
+  jc: "align",
+  spacing: "spacing",
+  indent: "indent",
+  keepNext: "keepNext",
+  keepLines: "keepLines",
+  pageBreakBefore: "pageBreakBefore",
+  borderBottom: "borderBottom",
+  shading: "shading",
+  outlineLevel: "outlineLevel",
+  outlineLvl: "outlineLevel"
+};
+var STYLE_RUN_KEY_MAP = {
+  bold: "bold",
+  italic: "italic",
+  underline: "underline",
+  strike: "strike",
+  color: "color",
+  size: "size",
+  fontSize: "size",
+  font: "font",
+  highlight: "highlight",
+  superscript: "superscript",
+  subscript: "subscript",
+  vertAlign: "vertAlign",
+  shading: "shading",
+  style: "style"
+};
+function validateStyleId(value, label = "styleId") {
+  const id = String(value ?? "").trim();
+  if (!/^[A-Za-z0-9_\u4e00-\u9fff-]{1,120}$/.test(id)) {
+    throw new DocxError(`Invalid ${label} "${value}". Use 1-120 characters: letters, digits, underscore, hyphen or CJK, without spaces.`, {
+      code: "EARGS"
+    });
+  }
+  return id;
+}
+function styleElements(doc) {
+  return childElements(doc.documentElement).filter((c) => c.tagName === "w:style");
+}
+function styleNameOf(styleEl) {
+  const nameEl = firstChild(styleEl, "w:name");
+  return nameEl ? attr(nameEl, "w:val") : null;
+}
+function ensureStyleChild(doc, styleEl, qname) {
+  const existing = firstChild(styleEl, qname);
+  if (existing) return existing;
+  return insertOrdered(styleEl, doc.createElement(qname), ORDER.style);
+}
+function removeStyleChild(styleEl, qname) {
+  const node = firstChild(styleEl, qname);
+  if (node) styleEl.removeChild(node);
+}
+function cleanupEmptyProp(styleEl, propEl) {
+  if (!propEl) return;
+  if ((propEl.attributes?.length ?? 0) === 0 && childElements(propEl).length === 0) styleEl.removeChild(propEl);
+}
+function removeStylePropTags(propEl, tags) {
+  if (!propEl) return [];
+  const removed = [];
+  for (const tag of tags) {
+    for (const child of childElements(propEl).filter((c) => c.tagName === tag)) {
+      removed.push(tag.replace(/^w:/, ""));
+      propEl.removeChild(child);
+    }
+  }
+  return removed;
+}
+async function opUpdateStyle(model, op) {
+  const pkg = model.pkg;
+  const { doc: stylesDoc } = ensureStylesPart(pkg);
+  const root = stylesDoc.documentElement;
+  const requestedType = op.type !== void 0 && op.type !== null ? String(op.type) : null;
+  if (requestedType !== null && !STYLE_TYPES.has(requestedType)) {
+    throw new DocxError(`Invalid style type "${requestedType}". Use paragraph, character, table or numbering.`, { code: "EARGS" });
+  }
+  const createType = requestedType ?? "paragraph";
+  const wantIdRaw = op.styleId !== void 0 && op.styleId !== null ? String(op.styleId).trim() : "";
+  const wantName = op.name !== void 0 && op.name !== null ? String(op.name).trim() : "";
+  let target = wantIdRaw ? styleElements(stylesDoc).find((el2) => attr(el2, "w:styleId") === wantIdRaw) ?? null : null;
+  if (!target && wantName) {
+    const matches = styleElements(stylesDoc).filter((el2) => {
+      const n = styleNameOf(el2);
+      return n && n.toLowerCase() === wantName.toLowerCase();
+    });
+    const preferred = requestedType ? matches.find((el2) => (attr(el2, "w:type") || "paragraph") === requestedType) : null;
+    target = preferred ?? matches.find((el2) => (attr(el2, "w:type") || "paragraph") === "paragraph") ?? matches[0] ?? null;
+  }
+  const created = !target;
+  if (created) {
+    if (!wantIdRaw) {
+      throw new DocxError(
+        "update_style requires styleId when creating a new style (no existing style was found by styleId or name).",
+        { code: "EARGS" }
+      );
+    }
+    const id = validateStyleId(wantIdRaw);
+    target = stylesDoc.createElement("w:style");
+    target.setAttribute("w:type", createType);
+    target.setAttribute("w:styleId", id);
+    root.appendChild(target);
+  }
+  const styleId = attr(target, "w:styleId");
+  if (!created && requestedType !== null) target.setAttribute("w:type", requestedType);
+  const updated = [];
+  if (op.name !== void 0 || created) {
+    const nameValue = op.name === null ? styleId : wantName || styleId;
+    ensureStyleChild(stylesDoc, target, "w:name").setAttribute("w:val", nameValue);
+    updated.push("name");
+  }
+  const previousLinkEl = firstChild(target, "w:link");
+  const previousLinkId = previousLinkEl ? attr(previousLinkEl, "w:val") : null;
+  const setStyleRef = (qname, value, key) => {
+    if (value === void 0) return;
+    if (value === null) removeStyleChild(target, qname);
+    else ensureStyleChild(stylesDoc, target, qname).setAttribute("w:val", String(value));
+    updated.push(key);
+  };
+  setStyleRef("w:basedOn", op.basedOn, "basedOn");
+  setStyleRef("w:next", op.next, "next");
+  setStyleRef("w:link", op.link, "link");
+  if (op.basedOn === void 0 && created) {
+    const defaultBase = createType === "paragraph" ? "Normal" : createType === "character" ? "DefaultParagraphFont" : null;
+    if (defaultBase && styleElements(stylesDoc).some((el2) => attr(el2, "w:styleId") === defaultBase)) {
+      ensureStyleChild(stylesDoc, target, "w:basedOn").setAttribute("w:val", defaultBase);
+    }
+  }
+  if (op.uiPriority !== void 0) {
+    if (op.uiPriority === null) removeStyleChild(target, "w:uiPriority");
+    else {
+      const n = Number(op.uiPriority);
+      if (!Number.isFinite(n)) throw new DocxError(`Invalid uiPriority "${op.uiPriority}".`, { code: "EARGS" });
+      ensureStyleChild(stylesDoc, target, "w:uiPriority").setAttribute("w:val", String(Math.round(n)));
+    }
+    updated.push("uiPriority");
+  }
+  if (op.qFormat !== void 0 || created && op.qFormat === void 0) {
+    const on = op.qFormat === void 0 ? true : Boolean(op.qFormat);
+    if (on) ensureStyleChild(stylesDoc, target, "w:qFormat");
+    else removeStyleChild(target, "w:qFormat");
+    updated.push("qFormat");
+  }
+  if (op.customStyle !== void 0 || op.builtIn !== void 0) {
+    let custom = op.customStyle === void 0 ? null : Boolean(op.customStyle);
+    if (custom === null && op.builtIn !== void 0) custom = !op.builtIn;
+    if (custom) ensureStyleChild(stylesDoc, target, "w:customStyle");
+    else removeStyleChild(target, "w:customStyle");
+    updated.push("customStyle");
+  }
+  if (op.default !== void 0) {
+    if (op.default) target.setAttribute("w:default", "1");
+    else target.removeAttribute("w:default");
+    updated.push("default");
+  }
+  const paraOpts = {};
+  if (op.paragraph !== void 0 && op.paragraph !== null) {
+    if (typeof op.paragraph !== "object" || Array.isArray(op.paragraph)) {
+      throw new DocxError("update_style paragraph must be an object of paragraph properties.", { code: "EARGS" });
+    }
+    for (const [key, value] of Object.entries(op.paragraph)) {
+      const mapped = STYLE_PARA_KEY_MAP[key];
+      if (!mapped) {
+        throw new DocxError(
+          `Unknown update_style paragraph property "${key}". Supported: ${Object.keys(STYLE_PARA_KEY_MAP).join(", ")}.`,
+          { code: "EARGS" }
+        );
+      }
+      if (value !== void 0) paraOpts[mapped] = value;
+    }
+  }
+  if (op.outlineLevel !== void 0 && paraOpts.outlineLevel === void 0) paraOpts.outlineLevel = op.outlineLevel;
+  let pPr = firstChild(target, "w:pPr");
+  if (Object.keys(paraOpts).length > 0) {
+    if (!pPr) pPr = insertOrdered(target, stylesDoc.createElement("w:pPr"), ORDER.style);
+    applyParagraphProps(stylesDoc, pPr, paraOpts);
+    updated.push("paragraph");
+  }
+  if (op.removeParagraphProps !== void 0) {
+    const tags = [];
+    for (const name of asNameList(op.removeParagraphProps)) {
+      for (const tag of resolvePropTags(PARAGRAPH_PROP_ALIASES, name, "paragraph")) tags.push(tag);
+    }
+    if (tags.length) {
+      if (!pPr) pPr = firstChild(target, "w:pPr");
+      const removed = removeStylePropTags(pPr, tags);
+      if (removed.length) updated.push("removeParagraphProps");
+      cleanupEmptyProp(target, pPr);
+    }
+  }
+  cleanupEmptyProp(target, pPr);
+  const runFmt = {};
+  if (op.run !== void 0 && op.run !== null) {
+    if (typeof op.run !== "object" || Array.isArray(op.run)) {
+      throw new DocxError("update_style run must be an object of character properties.", { code: "EARGS" });
+    }
+    for (const [key, value] of Object.entries(op.run)) {
+      const mapped = STYLE_RUN_KEY_MAP[key];
+      if (!mapped) {
+        throw new DocxError(`Unknown update_style run property "${key}". Supported: ${Object.keys(STYLE_RUN_KEY_MAP).join(", ")}.`, {
+          code: "EARGS"
+        });
+      }
+      if (value !== void 0) runFmt[mapped] = value;
+    }
+  }
+  let rPr = firstChild(target, "w:rPr");
+  const hasRunFmt = Object.keys(runFmt).length > 0;
+  if (hasRunFmt) {
+    if (!rPr) rPr = insertOrdered(target, stylesDoc.createElement("w:rPr"), ORDER.style);
+    applyRunFormat(stylesDoc, rPr, runFmt);
+    updated.push("run");
+  }
+  let runRemoved = [];
+  if (op.removeRunProps !== void 0) {
+    const tags = [];
+    for (const name of asNameList(op.removeRunProps)) {
+      for (const tag of resolvePropTags(RUN_PROP_ALIASES, name, "run")) tags.push(tag);
+    }
+    if (tags.length) {
+      if (!rPr) rPr = firstChild(target, "w:rPr");
+      runRemoved = removeStylePropTags(rPr, tags);
+      if (runRemoved.length) updated.push("removeRunProps");
+      cleanupEmptyProp(target, rPr);
+    }
+  }
+  cleanupEmptyProp(target, rPr);
+  let linkId = null;
+  if (op.link === null) linkId = null;
+  else if (op.link !== void 0) linkId = String(op.link);
+  else {
+    const linkEl = firstChild(target, "w:link");
+    linkId = linkEl ? attr(linkEl, "w:val") : null;
+  }
+  let linkedStyle;
+  const hasRunChanges = hasRunFmt || runRemoved.length > 0;
+  if (linkId && linkId !== styleId && op.updateLinkedStyle !== false) {
+    let linked = styleElements(stylesDoc).find((el2) => attr(el2, "w:styleId") === linkId) ?? null;
+    let linkedCreated = false;
+    if (!linked && (op.link !== void 0 || hasRunChanges)) {
+      const id = validateStyleId(linkId, "link");
+      linked = stylesDoc.createElement("w:style");
+      linked.setAttribute("w:type", "character");
+      linked.setAttribute("w:styleId", id);
+      const baseName = styleNameOf(target) || styleId;
+      const nameEl = insertOrdered(linked, stylesDoc.createElement("w:name"), ORDER.style);
+      nameEl.setAttribute("w:val", `${baseName} Char`);
+      if (styleElements(stylesDoc).some((el2) => attr(el2, "w:styleId") === "DefaultParagraphFont")) {
+        const baseEl = insertOrdered(linked, stylesDoc.createElement("w:basedOn"), ORDER.style);
+        baseEl.setAttribute("w:val", "DefaultParagraphFont");
+      }
+      const backEl = insertOrdered(linked, stylesDoc.createElement("w:link"), ORDER.style);
+      backEl.setAttribute("w:val", styleId);
+      root.appendChild(linked);
+      linkedCreated = true;
+    }
+    if (linked) {
+      const backEl = ensureStyleChild(stylesDoc, linked, "w:link");
+      backEl.setAttribute("w:val", styleId);
+      const linkedUpdated = [];
+      if (hasRunChanges) {
+        let lrPr = firstChild(linked, "w:rPr");
+        if (hasRunFmt) {
+          if (!lrPr) lrPr = insertOrdered(linked, stylesDoc.createElement("w:rPr"), ORDER.style);
+          applyRunFormat(stylesDoc, lrPr, runFmt);
+          linkedUpdated.push("run");
+        }
+        if (runRemoved.length) {
+          if (!lrPr) lrPr = firstChild(linked, "w:rPr");
+          removeStylePropTags(lrPr, runRemoved.map((n) => `w:${n}`));
+          cleanupEmptyProp(linked, lrPr);
+        }
+      }
+      if (linkedCreated) linkedUpdated.push("created");
+      linkedStyle = { styleId: linkId, created: linkedCreated, updated: linkedUpdated };
+    }
+  }
+  if (op.link === null && previousLinkId && previousLinkId !== styleId) {
+    const oldLinked = styleElements(stylesDoc).find((el2) => attr(el2, "w:styleId") === previousLinkId);
+    const backEl = oldLinked ? firstChild(oldLinked, "w:link") : null;
+    if (backEl && attr(backEl, "w:val") === styleId) oldLinked.removeChild(backEl);
+  }
+  return {
+    styleId,
+    name: styleNameOf(target) || styleId,
+    created,
+    updated,
+    ...linkedStyle ? { linkedStyle } : {}
+  };
+}
+async function opSetParagraphStyle(model, op, env) {
+  const p = resolveParagraph(model, op.index);
+  const cleared = applyClearDirectFormatting(model.doc, p, op);
+  const pPr = ensurePPr(p);
+  const props = paragraphPropOptions(op);
+  const { borderBottom, ...rest } = props;
+  applyParagraphProps(model.doc, pPr, rest);
+  if (borderBottom) applyParagraphProps(model.doc, pPr, { borderBottom });
+  applyParagraphPropRemovals(model.doc, pPr, op);
+  return cleared ? { index: op.index, cleared } : { index: op.index };
+}
+async function opInsertTable(model, op, env) {
+  const rows = op.rows;
+  if (!Array.isArray(rows) || rows.length === 0 || !rows.every((r) => Array.isArray(r))) {
+    throw new DocxError("insert_table requires 'rows' as a 2D array of cell strings (rows[0] is the header when header is true).", {
+      code: "EARGS"
+    });
+  }
+  const colCount = Math.max(1, ...rows.map((r) => r.length));
+  const ctx = blockContext(model, env.baseDir);
+  const totalWidth = ctx.maxWidthTwips;
+  let colWidthsTwips;
+  if (Array.isArray(op.columnWidths) && op.columnWidths.length === colCount) {
+    colWidthsTwips = op.columnWidths.map((w) => parseLengthToTwips(w, "cm"));
+  } else {
+    colWidthsTwips = Array.from({ length: colCount }, () => Math.floor(totalWidth / colCount));
+  }
+  const header = op.header !== false;
+  const colAligns = Array.isArray(op.alignments) ? op.alignments : null;
+  const tableRowsData = [];
+  for (let r = 0; r < rows.length; r += 1) {
+    const isHeader = header && r === 0;
+    const cells = [];
+    for (let c = 0; c < colCount; c += 1) {
+      const raw = rows[r][c];
+      let content = "";
+      let align = colAligns?.[c] ?? op.align ?? "left";
+      if (typeof raw === "string") content = raw;
+      else if (raw && typeof raw === "object") {
+        content = raw.markdown ?? raw.text ?? "";
+        if (raw.align) align = raw.align;
+      }
+      const tokens = parseInline(String(content).replace(/\r\n?/g, "\n"));
+      const runs = await tokensToNodes(tokens, { ...ctx, extraMarks: isHeader ? { bold: true } : {} });
+      cells.push({ paragraphs: [makeCellParagraph(ctx.doc, runs, { align, header: isHeader })] });
+    }
+    tableRowsData.push(cells);
+  }
+  const tbl = makeTable(ctx.doc, {
+    rows: tableRowsData,
+    header,
+    style: op.style || "TableGrid",
+    colWidthsTwips,
+    totalWidthTwips: totalWidth,
+    align: op.align === "center" || op.align === "right" ? op.align : void 0,
+    headerShading: op.headerShading !== false
+  });
+  return insertElements(model, [tbl], op.index);
+}
+async function opUpdateTableCell(model, op, env) {
+  const tbl = model.blockAt(op.index);
+  if (tbl.tagName !== "w:tbl") throw new DocxError(`Block ${op.index} is not a table.`, { code: "EINDEX" });
+  const rows = tableRows(tbl);
+  const row = Number(op.row);
+  const col = Number(op.col);
+  if (!Number.isInteger(row) || row < 1 || row > rows.length) {
+    throw new DocxError(`Row ${op.row} is out of range (table has ${rows.length} rows, 1-based).`, { code: "EINDEX" });
+  }
+  const cells = rowCells(rows[row - 1]);
+  if (!Number.isInteger(col) || col < 1 || col > cells.length) {
+    throw new DocxError(`Column ${op.col} is out of range (row ${row} has ${cells.length} cells, 1-based).`, { code: "EINDEX" });
+  }
+  const tc = cells[col - 1];
+  const ctx = blockContext(model, env.baseDir);
+  const content = op.markdown ?? op.text ?? "";
+  const tokens = parseInline(String(content).replace(/\r\n?/g, "\n"));
+  const runs = await tokensToNodes(tokens, ctx);
+  for (const c of childElements(tc)) if (c.tagName !== "w:tcPr") tc.removeChild(c);
+  tc.appendChild(makeCellParagraph(ctx.doc, runs, {}));
+  return { index: op.index, row, col };
+}
+async function opAddTableRow(model, op, env) {
+  const tbl = model.blockAt(op.index);
+  if (tbl.tagName !== "w:tbl") throw new DocxError(`Block ${op.index} is not a table.`, { code: "EINDEX" });
+  if (!Array.isArray(op.values)) throw new DocxError("add_table_row requires 'values' (array of cell strings).", { code: "EARGS" });
+  const ctx = blockContext(model, env.baseDir);
+  const rows = tableRows(tbl);
+  const colWidths = tableColWidths(tbl);
+  const aligns = Array.isArray(op.alignments) ? op.alignments : null;
+  const tr = await buildTableRow(ctx.doc, op.values, { colWidths, header: false, aligns }, ctx);
+  if (op.position !== void 0 && op.position !== null) {
+    const pos = Number(op.position);
+    if (!Number.isInteger(pos) || pos < 1 || pos > rows.length) {
+      throw new DocxError(`Row position ${op.position} is out of range (table has ${rows.length} rows).`, { code: "EINDEX" });
+    }
+    tbl.insertBefore(tr, rows[pos - 1]);
+    return { index: op.index, addedAtRow: pos };
+  }
+  tbl.appendChild(tr);
+  return { index: op.index, addedAtRow: rows.length + 1 };
+}
+async function opDeleteTableRow(model, op) {
+  const tbl = model.blockAt(op.index);
+  if (tbl.tagName !== "w:tbl") throw new DocxError(`Block ${op.index} is not a table.`, { code: "EINDEX" });
+  const rows = tableRows(tbl);
+  const row = Number(op.row);
+  if (!Number.isInteger(row) || row < 1 || row > rows.length) {
+    throw new DocxError(`Row ${op.row} is out of range (table has ${rows.length} rows, 1-based).`, { code: "EINDEX" });
+  }
+  if (rows.length === 1) {
+    model.removeBlocks(op.index, 1);
+    return { index: op.index, removedTable: true, message: "Removed the whole table because its last row was deleted." };
+  }
+  tbl.removeChild(rows[row - 1]);
+  return { index: op.index, removedRow: row };
+}
+async function opMergeTableCells(model, op) {
+  const doc = model.doc;
+  const tbl = model.blockAt(op.index);
+  if (tbl.tagName !== "w:tbl") throw new DocxError(`Block ${op.index} is not a table.`, { code: "EINDEX" });
+  const rows = tableRows(tbl);
+  const rowSpan = op.rowSpan === void 0 ? 1 : Math.floor(Number(op.rowSpan));
+  const colSpan = op.colSpan === void 0 ? 1 : Math.floor(Number(op.colSpan));
+  const r0 = Number(op.row) - 1;
+  const c0 = Number(op.col) - 1;
+  if (!Number.isInteger(r0) || r0 < 0 || r0 >= rows.length) throw new DocxError(`Row ${op.row} is out of range.`, { code: "EINDEX" });
+  if (!Number.isInteger(c0) || c0 < 0) throw new DocxError(`Column ${op.col} is invalid.`, { code: "EINDEX" });
+  if (rowSpan < 1 || colSpan < 1 || r0 + rowSpan > rows.length) {
+    throw new DocxError(`Merge range row=${op.row}, rowSpan=${rowSpan} exceeds the table.`, { code: "EINDEX" });
+  }
+  const topCells = rowCells(rows[r0]);
+  if (c0 + colSpan > topCells.length) throw new DocxError(`Merge range col=${op.col}, colSpan=${colSpan} exceeds the row width.`, { code: "EINDEX" });
+  if (rowSpan === 1 && colSpan === 1) return { index: op.index, message: "Nothing to merge." };
+  const topLeft = topCells[c0];
+  const topLeftTcPr = firstChild(topLeft, "w:tcPr") ?? insertOrdered(topLeft, doc.createElement("w:tcPr"), []);
+  const absorbParagraphs = (tc) => {
+    const paras = childElements(tc).filter((c) => c.tagName === "w:p");
+    for (const p of paras) {
+      const hasContent = childElements(p).some((c) => c.tagName !== "w:pPr");
+      if (hasContent) topLeft.appendChild(p);
+    }
+  };
+  for (let c = c0 + 1; c < c0 + colSpan; c += 1) {
+    absorbParagraphs(topCells[c]);
+    topCells[c].parentNode.removeChild(topCells[c]);
+  }
+  if (colSpan > 1) {
+    ensureChild(topLeftTcPr, "w:gridSpan", ORDER.tcPr).setAttribute("w:val", String(colSpan));
+  }
+  if (rowSpan > 1) {
+    const vMerge = ensureChild(topLeftTcPr, "w:vMerge", ORDER.tcPr);
+    vMerge.setAttribute("w:val", "restart");
+    for (let r = r0 + 1; r < r0 + rowSpan; r += 1) {
+      const cells = rowCells(rows[r]);
+      if (c0 + colSpan > cells.length) {
+        throw new DocxError(`Merge range col=${op.col}, colSpan=${colSpan} exceeds row ${r + 1} width.`, { code: "EINDEX" });
+      }
+      const cell = cells[c0];
+      const tcPr = firstChild(cell, "w:tcPr") ?? insertOrdered(cell, doc.createElement("w:tcPr"), []);
+      absorbParagraphs(cell);
+      for (const c of childElements(cell)) if (c.tagName !== "w:tcPr") cell.removeChild(c);
+      cell.appendChild(doc.createElement("w:p"));
+      const gs = ensureChild(tcPr, "w:gridSpan", ORDER.tcPr);
+      gs.setAttribute("w:val", String(colSpan));
+      const vm = ensureChild(tcPr, "w:vMerge", ORDER.tcPr);
+      vm.removeAttribute("w:val");
+      for (let c = c0 + 1; c < c0 + colSpan; c += 1) {
+        absorbParagraphs(cells[c]);
+        cells[c].parentNode.removeChild(cells[c]);
+      }
+    }
+  }
+  if (!firstChild(topLeft, "w:p")) topLeft.appendChild(doc.createElement("w:p"));
+  return { index: op.index, merged: { row: op.row, col: op.col, rowSpan, colSpan } };
+}
+async function opInsertImage(model, op, env) {
+  const ctx = blockContext(model, env.baseDir);
+  const loaded = await loadImage(op.image ?? op.path, env.baseDir);
+  const widthCm = op.width !== void 0 ? parseLengthToCm(op.width, "cm") : void 0;
+  const heightCm = op.height !== void 0 ? parseLengthToCm(op.height, "cm") : void 0;
+  const run = makeImageRun(model.pkg, model.doc, "word/document.xml", {
+    buffer: loaded.buffer,
+    ext: loaded.ext,
+    widthCm,
+    heightCm,
+    alt: op.alt || loaded.name,
+    name: loaded.name,
+    maxWidthTwips: ctx.maxWidthTwips
+  });
+  const p = makeParagraph(model.doc, { align: op.align || "center", spacing: { before: 4, after: 4 } }, [run]);
+  return insertElements(model, [p], op.index);
+}
+async function opInsertPageBreak(model, op) {
+  const p = makeParagraph(model.doc, {}, [makePageBreakRun(model.doc)]);
+  return insertElements(model, [p], op.index);
+}
+function isPageBreakElement(node) {
+  return node && node.tagName === "w:br" && attr(node, "w:type") === "page";
+}
+function runHasMeaningfulContent(run) {
+  for (const child of childElements(run)) {
+    if (child.tagName === "w:rPr") continue;
+    if (child.tagName === "w:t") {
+      if ((child.textContent ?? "").length > 0) return true;
+      continue;
+    }
+    return true;
+  }
+  return false;
+}
+async function opRemovePageBreaks(model, op) {
+  const p = resolveParagraph(model, op.index);
+  const scope = op.scope === void 0 || op.scope === null ? "all" : String(op.scope);
+  if (scope !== "all" && scope !== "start") {
+    throw new DocxError(`Invalid scope "${scope}" for remove_page_breaks. Use "all" (default) or "start".`, { code: "EARGS" });
+  }
+  let seenContent = false;
+  let removed = 0;
+  const touchedRuns = /* @__PURE__ */ new Set();
+  for (const run of collectParagraphRuns(p)) {
+    for (const child of childElements(run)) {
+      if (child.tagName === "w:rPr") continue;
+      if (isPageBreakElement(child)) {
+        if (scope === "all" || !seenContent) {
+          run.removeChild(child);
+          removed += 1;
+          touchedRuns.add(run);
+        }
+        continue;
+      }
+      if (child.tagName === "w:t") {
+        if ((child.textContent ?? "").trim().length > 0) seenContent = true;
+        continue;
+      }
+      if (child.tagName === "w:tab" || child.tagName === "w:softHyphen" || child.tagName === "w:lastRenderedPageBreak") continue;
+      seenContent = true;
+    }
+  }
+  let removedRuns = 0;
+  for (const run of touchedRuns) {
+    if (!runHasMeaningfulContent(run)) {
+      run.parentNode?.removeChild(run);
+      removedRuns += 1;
+    }
+  }
+  return { index: op.index, removed, removedRuns };
+}
+async function opInsertSection(model, op, env) {
+  const doc = model.doc;
+  if (op.index === void 0 || op.index === null || op.index === "end") {
+    throw new DocxError("insert_section requires 'index' (the block where the new section starts).", { code: "EARGS" });
+  }
+  model.blockAt(op.index);
+  const originalSectPr = model.ensureBodySectPr();
+  const newSectPr = originalSectPr.cloneNode(true);
+  const prevSectPr = originalSectPr.cloneNode(true);
+  setSectPrType(doc, newSectPr, op.type || "nextPage");
+  if (op.page) applyPageSetupToSectPr(doc, newSectPr, op.page);
+  if (op.inheritPageNumbering !== true) {
+    const inherited = firstChild(newSectPr, "w:pgNumType");
+    if (inherited) newSectPr.removeChild(inherited);
+  }
+  if (op.pageNumberStart !== void 0 || op.pageNumberFormat !== void 0) {
+    const pn = {};
+    if (op.pageNumberStart !== void 0) pn.start = op.pageNumberStart;
+    if (op.pageNumberFormat !== void 0) pn.format = op.pageNumberFormat;
+    applyPageNumberingToSectPr(doc, newSectPr, pn);
+  }
+  const breakParagraph = makeSectionBreakParagraph(doc, prevSectPr);
+  model.insertElements([breakParagraph], op.index);
+  model.body.replaceChild(newSectPr, originalSectPr);
+  const sections = model.sections();
+  return { sections: sections.length, newSection: sections.length, breakParagraphIndex: op.index };
+}
+async function opSetPageSetup(model, op) {
+  const sections = model.resolveSections(op.section, { defaultAll: true });
+  const page = {};
+  if (op.size !== void 0) page.size = op.size;
+  if (op.orientation !== void 0) page.orientation = op.orientation;
+  if (op.margins !== void 0) page.margins = op.margins;
+  if (Object.keys(page).length === 0) throw new DocxError("set_page_setup requires size, orientation or margins.", { code: "EARGS" });
+  for (const sec of sections) applyPageSetupToSectPr(model.doc, sec.sectPr, page);
+  return { sectionsUpdated: sections.map((s) => s.index) };
+}
+async function opSetPageNumbering(model, op) {
+  if (op.clear !== true && op.start === void 0 && op.format === void 0) {
+    throw new DocxError("set_page_numbering requires start, format or clear=true.", { code: "EARGS" });
+  }
+  const sections = model.resolveSections(op.section, { defaultAll: true });
+  const opts = { clear: op.clear === true };
+  if (op.start !== void 0) opts.start = op.start;
+  if (op.format !== void 0) opts.format = op.format;
+  for (const sec of sections) applyPageNumberingToSectPr(model.doc, sec.sectPr, opts);
+  const settings = sections.map((sec) => {
+    const pn = readPageSetup(sec.sectPr).pageNumbering;
+    return { section: sec.index, explicit: pn.explicit, start: pn.start, format: pn.format };
+  });
+  return {
+    sectionsUpdated: sections.map((s) => s.index),
+    pageNumbering: settings.length === 1 ? settings[0] : settings
+  };
+}
+async function opSetHeaderFooter(model, op, env, kind) {
+  const res = await setHeaderFooter(model, {
+    kind,
+    content: op.content ?? "",
+    type: op.type,
+    section: op.section,
+    baseDir: env.baseDir
+  });
+  return { kind, part: res.part, cleared: res.cleared };
+}
+async function opInsertToc(model, op, env) {
+  const styles = readStyles(model.pkg);
+  const headingCounts = {};
+  let totalHeadings = 0;
+  for (const block of model.blocks()) {
+    if (block.tagName !== "w:p") continue;
+    const level = headingLevelOf(block, styles);
+    if (level >= 1 && level <= 6) {
+      const key = String(level);
+      headingCounts[key] = (headingCounts[key] ?? 0) + 1;
+      totalHeadings += 1;
+    }
+  }
+  const minLevel = Math.min(6, Math.max(1, Number(op.minLevel ?? 1)));
+  const maxLevel = Math.min(6, Math.max(minLevel, Number(op.maxLevel ?? 3)));
+  let headingsInRange = 0;
+  for (const [level, count] of Object.entries(headingCounts)) {
+    const n = Number(level);
+    if (n >= minLevel && n <= maxLevel) headingsInRange += count;
+  }
+  let warning;
+  if (headingsInRange === 0) {
+    warning = `No headings found in levels ${minLevel}-${maxLevel} (document has ${totalHeadings} heading(s)). The TOC field was inserted but will have no entries until headings exist and the field is updated in Word.`;
+    if (op.requireHeadings === true) throw new DocxError(warning, { code: "ENOHEADINGS" });
+  }
+  setUpdateFields(model.pkg, true);
+  const p = makeTocParagraph(model.doc, {
+    minLevel: op.minLevel,
+    maxLevel: op.maxLevel,
+    hyperlinks: op.hyperlinks,
+    placeholder: op.placeholder
+  });
+  const info = insertElements(model, [p], op.index);
+  return {
+    ...info,
+    headingCounts,
+    headingsInRange,
+    ...warning ? { warning } : {}
+  };
+}
+async function opAddBookmark(model, op, env) {
+  const p = resolveParagraph(model, op.index);
+  const doc = model.doc;
+  const name = String(op.name ?? "").trim();
+  if (!/^[A-Za-z_\u4e00-\u9fff][A-Za-z0-9_\u4e00-\u9fff-]{0,39}$/.test(name)) {
+    throw new DocxError(
+      `Invalid bookmark name "${name}". Use 1-40 characters: letters, digits, underscore, hyphen, CJK; must not start with a digit or contain spaces.`,
+      { code: "EARGS" }
+    );
+  }
+  for (const node of Array.from(doc.documentElement.getElementsByTagName("w:bookmarkStart"))) {
+    if (attr(node, "w:name") === name) throw new DocxError(`Bookmark "${name}" already exists.`, { code: "EARGS" });
+  }
+  const id = model.nextBookmarkId();
+  const start = el(doc, "w:bookmarkStart", { "w:id": String(id), "w:name": name });
+  const end = el(doc, "w:bookmarkEnd", { "w:id": String(id) });
+  const hasQuery = op.find !== void 0 || op.regex !== void 0;
+  if (hasQuery) {
+    const { text } = collectTextRuns(p);
+    const ranges = findMatchRanges(text, { find: op.find, regex: op.regex, matchCase: op.matchCase !== false, all: false });
+    if (!ranges.length) throw new DocxError(`Bookmark anchor text not found in block ${op.index}.`, { code: "ENOTFOUND" });
+    const iso = isolateRange(p, ranges[0].start, ranges[0].end);
+    if (iso.ok && iso.runs.length && iso.runs.every((r) => r.parent === iso.runs[0].parent)) {
+      const parent = iso.runs[0].parent;
+      parent.insertBefore(start, iso.runs[0].node);
+      parent.insertBefore(end, iso.runs[iso.runs.length - 1].node.nextSibling);
+      return { index: op.index, bookmark: name, id, anchored: "text" };
+    }
+  }
+  const pPr = firstChild(p, "w:pPr");
+  if (pPr) p.insertBefore(start, pPr.nextSibling);
+  else p.insertBefore(start, p.firstChild);
+  p.appendChild(end);
+  return { index: op.index, bookmark: name, id, anchored: hasQuery ? "paragraph (fallback)" : "paragraph" };
+}
+async function opAddComment(model, op, env) {
+  const p = resolveParagraph(model, op.index);
+  const doc = model.doc;
+  const text = String(op.comment ?? "").trim();
+  if (!text) throw new DocxError("add_comment requires non-empty 'comment' text.", { code: "EARGS" });
+  const pkg = model.pkg;
+  const { part, doc: cdoc } = ensureCommentsPart(pkg);
+  let maxId = -1;
+  for (const c of Array.from(cdoc.documentElement.getElementsByTagName("w:comment"))) {
+    maxId = Math.max(maxId, Number(attr(c, "w:id") ?? -1));
+  }
+  const id = maxId + 1;
+  const author = String(op.author || "opencode-docx-editor");
+  const date = op.date || (/* @__PURE__ */ new Date()).toISOString().replace(/\.\d{3}Z$/, "Z");
+  const commentEl = cdoc.createElement("w:comment");
+  commentEl.setAttribute("w:id", String(id));
+  commentEl.setAttribute("w:author", author);
+  commentEl.setAttribute("w:date", date);
+  commentEl.setAttribute("w:initials", String(op.initials || author.slice(0, 2).toUpperCase()));
+  const ctx = {
+    pkg,
+    doc: cdoc,
+    partPath: part,
+    baseDir: env.baseDir,
+    maxWidthTwips: getContentWidthTwips(model.bodySectPr() ?? createDefaultSectPr(doc))
+  };
+  const blocks = parseMarkdown(text);
+  const paras = blocks.length ? await renderBlocks(blocks, ctx) : [];
+  const pNodes = paras.filter((n) => n.tagName === "w:p");
+  if (!pNodes.length) pNodes.push(cdoc.createElement("w:p"));
+  for (const cp of pNodes) {
+    const pPr = ensurePPr(cp);
+    const pStyle = firstChild(pPr, "w:pStyle");
+    if (!pStyle) ensureChild(pPr, "w:pStyle", ORDER.pPr).setAttribute("w:val", "CommentText");
+    commentEl.appendChild(cp);
+  }
+  cdoc.documentElement.appendChild(commentEl);
+  const rangeStart = el(doc, "w:commentRangeStart", { "w:id": String(id) });
+  const rangeEnd = el(doc, "w:commentRangeEnd", { "w:id": String(id) });
+  const refRun = doc.createElement("w:r");
+  const refPr = insertOrdered(refRun, doc.createElement("w:rPr"), []);
+  ensureChild(refPr, "w:rStyle", ORDER.rPr).setAttribute("w:val", "CommentReference");
+  refRun.appendChild(el(doc, "w:commentReference", { "w:id": String(id) }));
+  const hasQuery = op.find !== void 0 || op.regex !== void 0;
+  let anchored = "paragraph";
+  if (hasQuery) {
+    const { text: ptext } = collectTextRuns(p);
+    const ranges = findMatchRanges(ptext, { find: op.find, regex: op.regex, matchCase: op.matchCase !== false, all: false });
+    if (!ranges.length) throw new DocxError(`Comment anchor text not found in block ${op.index}.`, { code: "ENOTFOUND" });
+    const iso = isolateRange(p, ranges[0].start, ranges[0].end);
+    if (iso.ok && iso.runs.length && iso.runs.every((r) => r.parent === iso.runs[0].parent)) {
+      const parent = iso.runs[0].parent;
+      parent.insertBefore(rangeStart, iso.runs[0].node);
+      const after = iso.runs[iso.runs.length - 1].node.nextSibling;
+      parent.insertBefore(rangeEnd, after);
+      parent.insertBefore(refRun, rangeEnd.nextSibling);
+      anchored = "text";
+    }
+  }
+  if (anchored === "paragraph") {
+    const pPr = firstChild(p, "w:pPr");
+    if (pPr) p.insertBefore(rangeStart, pPr.nextSibling);
+    else p.insertBefore(rangeStart, p.firstChild);
+    p.appendChild(rangeEnd);
+    p.appendChild(refRun);
+  }
+  return { index: op.index, commentId: id, anchored };
+}
+async function opAddFootnote(model, op, env) {
+  const p = resolveParagraph(model, op.index);
+  const doc = model.doc;
+  const text = String(op.footnote ?? op.text ?? "").trim();
+  if (!text) throw new DocxError("add_footnote requires non-empty 'footnote' text.", { code: "EARGS" });
+  const pkg = model.pkg;
+  const { part, doc: fdoc } = ensureFootnotesPart(pkg);
+  let maxId = 0;
+  for (const f of Array.from(fdoc.documentElement.getElementsByTagName("w:footnote"))) {
+    maxId = Math.max(maxId, Number(attr(f, "w:id") ?? 0));
+  }
+  const id = maxId + 1;
+  const footnoteEl = fdoc.createElement("w:footnote");
+  footnoteEl.setAttribute("w:id", String(id));
+  const ctx = {
+    pkg,
+    doc: fdoc,
+    partPath: part,
+    baseDir: env.baseDir,
+    maxWidthTwips: getContentWidthTwips(model.bodySectPr() ?? createDefaultSectPr(doc))
+  };
+  const blocks = parseMarkdown(text);
+  const rendered = blocks.length ? await renderBlocks(blocks, ctx) : [];
+  const paras = rendered.filter((n) => n.tagName === "w:p");
+  const startP = paras[0] ?? fdoc.createElement("w:p");
+  const markRun = fdoc.createElement("w:r");
+  const markPr = insertOrdered(markRun, fdoc.createElement("w:rPr"), []);
+  ensureChild(markPr, "w:rStyle", ORDER.rPr).setAttribute("w:val", "FootnoteReference");
+  markRun.appendChild(fdoc.createElement("w:footnoteRef"));
+  const startPPr = firstChild(startP, "w:pPr");
+  if (startPPr) startP.insertBefore(markRun, startPPr.nextSibling);
+  else startP.insertBefore(markRun, startP.firstChild);
+  startP.insertBefore(fdoc.createTextNode(" "), markRun.nextSibling);
+  if (!paras.length) paras.push(startP);
+  for (const fp of paras) {
+    const pPr = ensurePPr(fp);
+    const pStyle = firstChild(pPr, "w:pStyle");
+    if (!pStyle) ensureChild(pPr, "w:pStyle", ORDER.pPr).setAttribute("w:val", "FootnoteText");
+    footnoteEl.appendChild(fp);
+  }
+  fdoc.documentElement.appendChild(footnoteEl);
+  const refRun = doc.createElement("w:r");
+  const refPr = insertOrdered(refRun, doc.createElement("w:rPr"), []);
+  ensureChild(refPr, "w:rStyle", ORDER.rPr).setAttribute("w:val", "FootnoteReference");
+  refRun.appendChild(el(doc, "w:footnoteReference", { "w:id": String(id) }));
+  const hasQuery = op.find !== void 0 || op.regex !== void 0;
+  let anchored = "end of paragraph";
+  if (hasQuery) {
+    const { text: ptext } = collectTextRuns(p);
+    const ranges = findMatchRanges(ptext, { find: op.find, regex: op.regex, matchCase: op.matchCase !== false, all: false });
+    if (!ranges.length) throw new DocxError(`Footnote anchor text not found in block ${op.index}.`, { code: "ENOTFOUND" });
+    const iso = isolateRange(p, ranges[0].start, ranges[0].end);
+    if (iso.ok && iso.runs.length && iso.runs.every((r) => r.parent === iso.runs[0].parent)) {
+      const last = iso.runs[iso.runs.length - 1];
+      last.parent.insertBefore(refRun, last.node.nextSibling);
+      anchored = "after text";
+    }
+  }
+  if (anchored === "end of paragraph") p.appendChild(refRun);
+  return { index: op.index, footnoteId: id, anchored };
+}
+async function opInsertFormula(model, op, env) {
+  const doc = model.doc;
+  const display = op.display !== false;
+  let xml;
+  if (op.latex !== void 0 && op.latex !== null) {
+    xml = latexToOmmlXml(String(op.latex), display);
+  } else if (op.omml !== void 0 && op.omml !== null) {
+    const raw = String(op.omml).trim();
+    if (raw.startsWith("<m:oMathPara")) xml = raw;
+    else if (raw.startsWith("<m:oMath")) xml = display ? `<m:oMathPara><m:oMathParaPr><m:jc m:val="center"/></m:oMathParaPr>${raw}</m:oMathPara>` : raw;
+    else xml = display ? `<m:oMathPara><m:oMathParaPr><m:jc m:val="center"/></m:oMathParaPr><m:oMath>${raw}</m:oMath></m:oMathPara>` : `<m:oMath>${raw}</m:oMath>`;
+  } else {
+    throw new DocxError("insert_formula requires 'latex' (subset) or raw 'omml'.", { code: "EARGS" });
+  }
+  const p = makeParagraph(doc, {});
+  const frag = parseXmlFragment(doc, xml);
+  for (const child of Array.from(frag.childNodes)) p.appendChild(child);
+  return { ...insertElements(model, [p], op.index), format: "omml" };
+}
+async function opSetWatermark(model, op, env) {
+  const res = await setWatermark(model, { ...op, baseDir: env.baseDir });
+  return { watermark: res.text, part: res.part };
+}
+var HANDLERS = {
+  insert_markdown: opInsertMarkdown,
+  insert_heading: opInsertHeading,
+  insert_paragraph: opInsertParagraph,
+  update_paragraph: opUpdateParagraph,
+  delete_block: opDeleteBlock,
+  replace_text: opReplaceText,
+  format_text: opFormatText,
+  set_paragraph_style: opSetParagraphStyle,
+  update_style: opUpdateStyle,
+  insert_table: opInsertTable,
+  update_table_cell: opUpdateTableCell,
+  add_table_row: opAddTableRow,
+  delete_table_row: opDeleteTableRow,
+  merge_table_cells: opMergeTableCells,
+  insert_image: opInsertImage,
+  insert_page_break: opInsertPageBreak,
+  remove_page_breaks: opRemovePageBreaks,
+  insert_section: opInsertSection,
+  set_page_setup: opSetPageSetup,
+  set_page_numbering: opSetPageNumbering,
+  set_header: (model, op, env) => opSetHeaderFooter(model, op, env, "header"),
+  set_footer: (model, op, env) => opSetHeaderFooter(model, op, env, "footer"),
+  insert_toc: opInsertToc,
+  add_bookmark: opAddBookmark,
+  add_comment: opAddComment,
+  add_footnote: opAddFootnote,
+  insert_formula: opInsertFormula,
+  set_watermark: opSetWatermark
+};
+var EDIT_OP_NAMES = Object.keys(HANDLERS);
+async function applyEditOps(model, ops, options = {}) {
+  if (!Array.isArray(ops) || ops.length === 0) {
+    throw new DocxError("ops must be a non-empty array of edit operations.", { code: "EARGS" });
+  }
+  const env = { baseDir: options.baseDir || process.cwd(), nextRevId: null };
+  let nextRev = model.nextRevisionId();
+  env.nextRevId = () => {
+    const id = nextRev;
+    nextRev += 1;
+    return id;
+  };
+  const results = [];
+  for (let i = 0; i < ops.length; i += 1) {
+    const op = ops[i];
+    if (!op || typeof op !== "object" || typeof op.op !== "string") {
+      throw new DocxError(`Operation ${i + 1}: each operation must be an object with a string "op" field.`, { code: "EARGS" });
+    }
+    const handler = HANDLERS[op.op];
+    if (!handler) {
+      throw new DocxError(`Operation ${i + 1}: unknown op "${op.op}". Supported: ${EDIT_OP_NAMES.join(", ")}.`, {
+        code: "EARGS"
+      });
+    }
+    try {
+      const result = await handler(model, op, env);
+      results.push({ op: op.op, ...result });
+    } catch (error) {
+      if (error instanceof DocxError) {
+        throw new DocxError(`Operation ${i + 1} (${op.op}) failed: ${error.message}`, { code: error.code, hint: error.hint });
+      }
+      throw new DocxError(`Operation ${i + 1} (${op.op}) failed: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+  return results;
 }
 
 // src/core/render/index.js
@@ -5600,7 +6668,7 @@ var HIGHLIGHT_CSS = {
   black: "#000000",
   white: "#ffffff"
 };
-function toggleOn(node) {
+function toggleOn2(node) {
   const v = attr(node, "w:val");
   if (v === null) return true;
   return !["0", "false", "off"].includes(String(v).toLowerCase());
@@ -5648,7 +6716,7 @@ function extractPPr(pPr) {
   }
   for (const tag of ["keepNext", "pageBreakBefore", "keepLines"]) {
     const n = firstChild(pPr, `w:${tag}`);
-    if (n) out[tag] = toggleOn(n);
+    if (n) out[tag] = toggleOn2(n);
   }
   const shd = firstChild(pPr, "w:shd");
   if (shd && attr(shd, "w:fill") && attr(shd, "w:fill") !== "auto") out.fill = attr(shd, "w:fill");
@@ -5668,7 +6736,7 @@ function extractRPr(rPr) {
   if (!rPr) return out;
   for (const [tag, key] of [["b", "bold"], ["i", "italic"], ["strike", "strike"], ["caps", "caps"]]) {
     const n = firstChild(rPr, `w:${tag}`);
-    if (n) out[key] = toggleOn(n);
+    if (n) out[key] = toggleOn2(n);
   }
   const u = firstChild(rPr, "w:u");
   if (u) out.underline = attr(u, "w:val") !== "none";
@@ -6810,12 +7878,13 @@ var PAGE_OPTION_SCHEMA = {
 var EDIT_OPS_DOC = `ops: ordered array of operations (each index is a 1-based block number from docx_read; paragraphs and tables are counted together; omit index/"end" appends at the end; each op sees the result of previous ops):
 - insert_markdown {index?, markdown, style?}: parse markdown (headings #, bold/italic/strike/code, links, images ![alt](path){width=8cm height=5cm}, nested lists, GFM tables, blockquotes, fenced code, $$math$$ / $math$, [TOC], a line "\\pagebreak" for a page break) and insert blocks.
 - insert_heading {index?, level 1-6, text (inline markdown)}
-- insert_paragraph {index?, text | markdown | runs:[Run], style?, align? left|center|right|justify, spacing?{before,after (pt),line (multiplier)}, indent?{left,right,firstLine,hanging (cm)}, bold?, italic?, underline?, strike?, color?, size? (pt), font?, highlight?, bullet?, numbered?}
-- update_paragraph {index, text | markdown | runs?, style?, align?, spacing?, indent?, pageBreakBefore?, keepNext?, borderBottom? {sz,color} | null, shading? hex | null} (replaces content when text/markdown/runs given, keeps paragraph properties)
+- insert_paragraph {index?, text | markdown | runs:[Run], style?, align? left|center|right|justify, spacing?{before,after (pt),line (multiplier)}, indent?{left,right,firstLine,hanging (cm)}, outlineLevel? 0-8 (0=Heading1), bold?, italic?, underline?, strike?, color?, size? (pt), font?, highlight?, bullet?, numbered?}
+- update_paragraph {index, text | markdown | runs?, style?, align?, spacing?, indent?, outlineLevel?, pageBreakBefore?, keepNext?, keepLines?, borderBottom? {sz,color} | null, shading? hex | null, clearDirectFormatting? true | string[], clearRunFormatting? (default true with true), keepParagraphProps? string[], keepRunProps? string[]} (replaces content when text/markdown/runs given, keeps paragraph properties; null removes a property/element, e.g. indent:null, spacing:null, align:null, indent:{firstLine:null})
 - delete_block {index, count? (default 1)}
 - replace_text {find | regex, replace, matchCase? (default true), all? (default true), index? (limit to one paragraph), occurrence?, trackChanges? false, author?} (regex replace supports $1..$9)
 - format_text {index?, find | regex?, occurrence?, all?, formatting:{bold?,italic?,underline?,strike?,color?,size?,font?,highlight?,superscript?,subscript?,clear?}} (no find/regex = whole paragraph(s); booleans false remove formatting)
-- set_paragraph_style {index, style?, align?, spacing?, indent?, pageBreakBefore?, keepNext?, keepLines?, borderBottom? | null, shading? | null}
+- set_paragraph_style {index, style?, align?, spacing?, indent?, outlineLevel?, pageBreakBefore?, keepNext?, keepLines?, borderBottom? | null, shading? | null, clearDirectFormatting? true | string[], clearRunFormatting? (default true with true), keepParagraphProps? string[], keepRunProps? string[]} (clearDirectFormatting:true removes direct paragraph props except pStyle/sectPr and direct run formatting except rStyle (nested options to keep listed props); a string array like ["indent","spacing","bold"] clears only those; null values remove elements/attributes)
+- update_style {styleId? | name?, type? paragraph|character|table|numbering, name?, basedOn? | null, next? | null, link? | null, uiPriority?, qFormat?, customStyle?, builtIn?, default?, outlineLevel? 0-8, paragraph?{align/alignment, spacing, indent, keepNext, keepLines, pageBreakBefore, borderBottom, shading, outlineLevel}, run?{bold, italic, underline, strike, color, size/fontSize (pt), font, highlight, superscript, subscript, vertAlign, shading, style}, removeParagraphProps? string[], removeRunProps? string[], updateLinkedStyle? (default true)} (upsert: creates the style when no existing style matches styleId or style name, case-insensitive; incremental update keeps untouched properties; when the style has a w:link character style like "\u6807\u9898 2 Char", run changes are mirrored to it; updating by name can match localised built-in styles such as styleId="2" name="heading 2")
 - insert_table {index?, rows: string[][], header? true, style? "TableGrid", columnWidths? cm[], alignments? ("left"|"center"|"right")[], align?}
 - update_table_cell {index (table block), row (1-based), col (1-based), markdown | text}
 - add_table_row {index, values: string[], position? (1-based row to insert before; default append)}
@@ -6823,11 +7892,13 @@ var EDIT_OPS_DOC = `ops: ordered array of operations (each index is a 1-based bl
 - merge_table_cells {index, row, col, rowSpan? (default 1), colSpan? (default 1)} (content of merged cells is appended to the top-left cell)
 - insert_image {index?, image (local path relative to project, absolute path, URL, or data: URL), width?/height? (cm or "12pt"), align? center|left|right, alt?}
 - insert_page_break {index?}
-- insert_section {index, type? nextPage|continuous|evenPage|oddPage, page? {size?, orientation?, margins?}} (starts a new section at block index; page settings apply to the new section)
+- remove_page_breaks {index, scope? "all"|"start" (default "all")} (deletes run-level <w:br w:type="page"/> page breaks in the paragraph; "start" only leading breaks before visible text; removes runs left empty, keeps the paragraph)
+- insert_section {index, type? nextPage|continuous|evenPage|oddPage, page? {size?, orientation?, margins?}, pageNumberStart?, pageNumberFormat?, inheritPageNumbering? false} (starts a new section at block index; page settings apply to the new section; the new section does NOT inherit the previous section's page-number restart/format unless inheritPageNumbering=true; pageNumberStart/pageNumberFormat set w:pgNumType on the new section)
 - set_page_setup {section? "all"|"last"|n (default "all"), size?, orientation?, margins?}
+- set_page_numbering {section? "all"|"last"|n (default "all"), start? integer 0-32767 | null, format? decimal|lowerRoman|upperRoman|lowerLetter|upperLetter|chineseCounting|chineseCountingThousand|... | null, clear? true} (sets w:pgNumType start/fmt on the section; null removes that attribute; clear:true removes w:pgNumType entirely)
 - set_header {content (markdown; use {{page}} and {{pages}} for page numbers; "" removes it), type? default|first|even, section? "all"|"last"|n}
 - set_footer {content, type?, section?} (same as set_header)
-- insert_toc {index?, minLevel? 1, maxLevel? 3, placeholder?} (updates fields on open; Word/WPS fills entries when updating the field)
+- insert_toc {index?, minLevel? 1, maxLevel? 3, placeholder?, requireHeadings? false} (updates fields on open; Word/WPS fills entries when updating the field; returns headingCounts and headingsInRange; if no headings exist in minLevel..maxLevel it still inserts the field but returns warning; requireHeadings:true makes that an error)
 - add_bookmark {index, name (letters/digits/_/-, no spaces), find? | regex?} (wraps matched text or the whole paragraph)
 - add_comment {index, find? | regex?, comment (markdown), author?, initials?}
 - add_footnote {index, find? | regex?, footnote (markdown)} (reference is placed after the match or at paragraph end)
@@ -6916,7 +7987,7 @@ function createDocxTools({ baseDir, config } = {}) {
   });
   tools.push({
     name: "read",
-    description: "Read a Word document. For .docx returns a structured outline: each body block with its 1-based block number (used by docx_edit), style label (H1..H6, P, List, Quote, Title), paragraph text (fields shown as {{PAGE}}), tables as markdown-like grids, plus sections (page size/margins), headers/footers, comments, footnotes and metadata. detail='runs' also lists run-level formatting; detail='outline' lists only headings and tables. Legacy binary .doc returns extracted plain text only (read-only; cannot be edited).",
+    description: "Read a Word document. For .docx returns a structured outline: each body block with its 1-based block number (used by docx_edit), style label (H1..H6, P, List, Quote, Title), paragraph text (fields shown as {{PAGE}}), tables as markdown-like grids, plus sections (page size/margins, break type, page numbering), headers/footers, comments, footnotes and metadata. Section-break paragraphs are marked like '[section break: nextPage]'. detail='runs' also lists run-level formatting; detail='outline' lists only headings and tables. include:['styles'] lists paragraph/character styles with explicit properties (font size, bold/italic, colour, font, outline level, spacing, indent, basedOn/link). Legacy binary .doc returns extracted plain text only (read-only; cannot be edited).",
     input: {
       type: "object",
       properties: {
